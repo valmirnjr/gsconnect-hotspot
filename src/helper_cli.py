@@ -91,7 +91,11 @@ def configure():
     print('GSConnect Network Helper')
     uuid, device, addresses = choose_connection()
     profile = choose_peer(uuid, device, addresses)
-    print(f'Allow {profile.peer} on this network and start the helper at boot.')
+    if (app.SYSTEMD / app.SERVICE).exists():
+        app.check_service_owner()
+        print('This will replace the current network configuration.')
+    peer = 'the phone hotspot gateway' if profile.peer == 'gateway' else profile.peer
+    print(f'Allow {peer} on this network and start the helper at boot.')
     print(f'Other networks on {device} will block TCP 1716–1764 and UDP 1716.')
     if input('Apply this configuration? [y/N] ').strip().lower() not in ('y', 'yes'):
         print('Cancelled.')
@@ -116,10 +120,12 @@ def main():
         configure()
     elif action == 'logs':
         subprocess.run(['/usr/bin/journalctl', '--no-pager', '-u', app.SERVICE, '-b', '-n', '50'], check=True)
-    elif action != 'remove' or input('Remove the service and its firewall rules? [y/N] ').strip().lower() in (
-        'y',
-        'yes',
-    ):
+    else:
+        if action == 'remove':
+            reply = input('Remove the service and its firewall rules? [y/N] ')
+            if reply.strip().lower() not in ('y', 'yes'):
+                print('Cancelled.')
+                return
         admin(action)
 
 

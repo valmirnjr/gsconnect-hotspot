@@ -301,7 +301,10 @@ def preflight(profile):
 
     hotspot_events.load_gi()  # Verify the listener dependency before changing files.
     if not run(['/usr/sbin/ufw', 'status']).startswith('Status: active'):
-        raise RuntimeError('UFW must already be enabled; its global policy was not changed')
+        raise RuntimeError(
+            'UFW is inactive. Review your firewall policy with sudo ufw status verbose before enabling it. '
+            'Setup left UFW unchanged.'
+        )
     active = nm('--terse', '--fields', 'UUID,DEVICE', 'connection', 'show', '--active')
     if f'{profile.profile_uuid}:{profile.interface}' not in active.splitlines():
         raise RuntimeError('Connect to the selected NetworkManager profile on the specified interface first')
@@ -373,15 +376,24 @@ def service_state():
     return run(['/usr/bin/systemctl', 'show', '--property=ActiveState', '--value', SERVICE])
 
 
-def verify_install():
-    active = service_state()
+def access_state():
     firewall = runtime.Firewall()
     sets = firewall.guard()
     _, _, jumps = firewall.snapshot()
-    if active != 'active' or not sets or not all(s.get('elem') for s in sets.values()) or len(jumps) != 1:
+    if sets:
+        populated = [bool(s.get('elem')) for s in sets.values()]
+        if all(populated) and len(jumps) == 1:
+            return 'allowed'
+        if not any(populated) and not jumps:
+            return 'closed'
+    return 'unverified'
+
+
+def verify_install():
+    if service_state() != 'active' or access_state() != 'allowed':
         raise RuntimeError(
             'Files installed, but phone access could not be verified. Check the network and '
-            'run journalctl -u gsconnect-hotspot.service -b -n 50.'
+            'run gsconnect-helper logs.'
         )
 
 
@@ -408,17 +420,19 @@ def status():
     if not settings_path().exists():
         print('No configuration found. Run gsconnect-helper configure.')
         return
-    firewall = runtime.Firewall()
-    sets = firewall.guard()
-    _, rules, jumps = firewall.snapshot()
     profile = hotspot_config.NetworkProfile.read(settings_path())
-    print('Service:', service_state())
-    print('Interface:', profile.interface)
-    print('Peer:', profile.peer)
-    print('Kernel guard:', 'present' if sets is not None else 'absent')
-    print('Authorized peers:', {name: bool(value.get('elem')) for name, value in (sets or {}).items()})
-    print('Runtime bridge rules:', len(rules), 'UFW jumps:', len(jumps))
-    print('Event-driven mode; no periodic checker and no automatic expiry.')
+    service = service_state()
+    access = access_state()
+    print('Service:', service)
+    print('Firewall access:', access)
+    print('Network adapter:', profile.interface)
+    print('Phone address:', 'automatic (hotspot gateway)' if profile.peer == 'gateway' else profile.peer)
+    if access == 'unverified' or service == 'failed' or (service != 'active' and access == 'allowed'):
+        print('Check gsconnect-helper logs. Access has no automatic timeout.')
+    elif service == 'inactive':
+        print('Run gsconnect-helper resume to start the service.')
+    elif access == 'closed':
+        print('Connect to the configured network or run gsconnect-helper configure to change it.')
 
 
 def checksum(data):

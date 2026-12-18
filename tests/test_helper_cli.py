@@ -2,6 +2,8 @@
 import io
 import unittest
 from contextlib import ExitStack, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from fixtures import HOTSPOT
@@ -17,6 +19,8 @@ class WizardTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        self.units = Path(stack.enter_context(TemporaryDirectory()))
+        stack.enter_context(patch.object(app, 'SYSTEMD', self.units))
         self.output = stack.enter_context(redirect_stdout(io.StringIO()))
         self.read = stack.enter_context(patch('builtins.input'))
         self.admin = stack.enter_context(patch.object(cli, 'admin'))
@@ -69,6 +73,29 @@ class WizardTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'gateway'):
             cli.configure()
         self.admin.assert_not_called()
+
+    def test_existing_service_is_disclosed_before_confirmation(self):
+        (self.units / app.SERVICE).write_text(app.service_text())
+        self.nm.side_effect = [WIFI, ADDRESS, '192.168.50.1']
+        self.read.side_effect = ['1', '']
+        cli.configure()
+        self.admin.assert_not_called()
+        self.assertIn('replace the current network configuration', self.output.getvalue())
+
+    def test_status_suggests_resume_for_paused_service(self):
+        config = self.units / 'test.conf'
+        config.write_text(HOTSPOT.serialize())
+        with (
+            patch.object(app, 'settings_path', return_value=config),
+            patch.object(app, 'service_state', return_value='inactive'),
+            patch.object(app.runtime, 'Firewall') as factory,
+        ):
+            fw = factory.return_value
+            fw.guard.return_value = {'peers': {}}
+            fw.snapshot.return_value = ([], [], [])
+            app.status()
+        self.assertIn('Firewall access: closed', self.output.getvalue())
+        self.assertIn('gsconnect-helper resume', self.output.getvalue())
 
     def test_management_commands(self):
         for command in ('pause', 'resume', 'status'):
