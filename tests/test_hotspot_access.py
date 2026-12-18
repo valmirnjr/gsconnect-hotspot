@@ -439,7 +439,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_service_stop_cleanup_can_acquire_mutation_lock_during_uninstall(self):
         app.SYSTEMD.mkdir()
-        (app.SYSTEMD / app.SERVICE).write_text(app.MARKER)
+        (app.SYSTEMD / app.SERVICE).write_text(app.service_text())
         stopped = []
 
         def systemctl(arguments, payload=None):
@@ -458,6 +458,37 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(stopped, [True])
         self.assertFalse((app.SYSTEMD / app.SERVICE).exists())
 
+    def test_package_configuration_leaves_package_code_to_dpkg(self):
+        settings = self.directory / 'etc/gsconnect-helper.conf'
+        app.LIB.mkdir()
+        code = app.LIB / 'hotspot_access.py'
+        code.write_text('dpkg owns this file')
+        with (
+            patch.object(app, 'PACKAGED', True),
+            patch.object(app, 'PACKAGE_SETTINGS', settings),
+            patch.object(app, 'preflight'),
+            patch.object(app, 'verify_install'),
+            patch.object(app, 'check_install_directories'),
+            patch.object(app.os, 'fchown'),
+            patch.object(app, 'run'),
+            patch.object(app.runtime, 'Firewall'),
+            redirect_stdout(io.StringIO()),
+        ):
+            app.install(HOTSPOT)
+            self.assertEqual(app.hotspot_config.NetworkProfile.read(settings), HOTSPOT)
+            self.assertFalse(app.MANAGER.exists())
+            app.remove()
+        self.assertFalse(settings.exists())
+        self.assertEqual(code.read_text(), 'dpkg owns this file')
+
+    def test_other_installation_cannot_be_removed(self):
+        app.SYSTEMD.mkdir()
+        (app.SYSTEMD / app.SERVICE).write_text(app.MARKER + '\nExecStart=/other/installer watch\n')
+        with patch.object(app, 'check_install_directories'), patch.object(app, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'different installation'):
+                app.remove()
+            run.assert_not_called()
+
     def test_pause_and_resume_only_control_the_owned_service(self):
         app.SYSTEMD.mkdir()
         unit = app.SYSTEMD / app.SERVICE
@@ -472,7 +503,7 @@ class ControllerTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'unrelated file'):
                         app.main()
                     command.assert_not_called()
-                    unit.write_text(app.MARKER)
+                    unit.write_text(app.service_text())
                     app.main()
                     command.assert_called_once_with(['/usr/bin/systemctl', operation, app.SERVICE])
                     command.reset_mock()

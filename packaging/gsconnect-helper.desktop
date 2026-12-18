@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GSConnect Network Helper
+Comment=Choose a network and phone for GSConnect
+Exec=/usr/lib/gsconnect-helper/setup
+Icon=preferences-system-network
+Terminal=true
+Categories=Network;

@@ -1,67 +1,46 @@
 # GSConnect Network Helper
 
-Use this if UFW blocks phone discovery or remote input on a trusted local
-network. The helper allows one phone on a selected NetworkManager connection
-and closes access when you leave it.
+Use this when UFW blocks phone discovery or remote input. The helper allows
+one phone on a trusted network and closes access when the computer leaves it.
 
 ## Requirements
 
 - **Phone** — [KDE Connect for Android](https://kdeconnect.kde.org/download.html).
 - **Computer** — Ubuntu Desktop with GNOME, [GSConnect](https://extensions.gnome.org/extension/1319/gsconnect/), NetworkManager, systemd and active UFW.
-- **Network** — Both devices share an IPv4 subnet and can reach each other.
-  The computer can use Wi-Fi or Ethernet.
-
-Ubuntu Desktop is the target distribution. Live testing is pending.
+- Both devices must be able to reach each other on the same IPv4 subnet.
 
 ## Setup
 
-Connect both devices. From the repository root, run
+Connect both devices, then choose one installation method.
 
-```sh
-sudo apt install python3 python3-gi gir1.2-nm-1.0 ufw nftables iptables iproute2 util-linux
-sudo ufw status numbered
-nmcli -f NAME,UUID,TYPE,DEVICE connection show --active
-```
+- **Ubuntu package** — Open the `.deb` in your software installer. Once installed,
+  launch **GSConnect Network Helper** from the apps menu or run `gsconnect-helper configure`.
+- **Source download** — Extract the archive, open a terminal in the project folder
+  and run `./install.sh`. It offers to install missing system packages.
 
-If UFW is inactive, stop here. Use the `DEVICE` and `UUID` from the active
-connection that reaches the phone.
+Select the computer’s network if prompted. Choose how your phone connects.
 
-| Network | Set `PEER` to |
+| Connection | What to enter |
 | --- | --- |
-| Shared Wi-Fi or wired LAN | The phone’s IPv4 address from its Wi-Fi settings. Reserve that address on the router to prevent reassignment. |
-| Phone provides the hotspot | `gateway` to follow the phone’s private gateway address automatically. |
+| Phone provides the hotspot | Choose the hotspot option. The helper detects the phone’s address. |
+| Shared Wi-Fi or Ethernet | Enter the phone’s IPv4 address from its Wi-Fi settings. Reserve it on the router to prevent reassignment. |
 
-Replace the placeholders with your values and run the compatibility check.
+Review the selection and confirm. Setup checks compatibility, enables the service
+at boot and verifies firewall access. Pair the devices and try **Remote Input**
+in KDE Connect.
 
-```sh
-DEVICE='<DEVICE>'
-PROFILE='<UUID>'
-PEER='<phone IPv4 address or gateway>'
-sudo /usr/bin/python3 -B src/hotspot_access.py check --interface "$DEVICE" --profile "$PROFILE" --peer "$PEER"
-```
-
-**Installing blocks TCP 1716–1764 and UDP 1716 on other networks using that
-adapter.** If the check passes, install in the same terminal.
-
-```sh
-sudo /usr/bin/python3 -B src/hotspot_access.py install --interface "$DEVICE" --profile "$PROFILE" --peer "$PEER"
-sudo /usr/local/sbin/gsconnect-hotspot status
-```
-
-Expect three `True` flags on the selected network and three `False` flags after
-disconnecting. Pair the devices and try **Remote Input** in KDE Connect.
-
-The service starts at boot and tracks the computer’s address. Repeat setup
-if the profile, adapter or configured phone address changes.
+> UFW must already be active. The helper blocks TCP 1716–1764 and UDP 1716 on
+> other networks using the selected adapter. Access has no automatic timeout.
 
 ## Controls
 
-Access has no timeout. If the service fails, check the logs.
+| Task | Command |
+| --- | --- |
+| Check access or read logs | `gsconnect-helper status` or `gsconnect-helper logs` |
+| Change network or phone address | `gsconnect-helper configure` |
+| Pause until resumed or rebooted | `gsconnect-helper pause` |
+| Resume | `gsconnect-helper resume` |
+| Uninstall the Ubuntu package | `sudo apt remove gsconnect-helper` |
+| Uninstall a source installation | `gsconnect-helper remove` or `./uninstall.sh` |
 
-```sh
-journalctl -u gsconnect-hotspot.service -b -n 50
-```
-
-To uninstall, run `sudo /usr/local/sbin/gsconnect-hotspot remove`.
-
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [GPL-3.0-only](LICENSE)
+Live testing is pending. [Advanced setup and development](CONTRIBUTING.md) · [Security](SECURITY.md) · [GPL-3.0-only](LICENSE)

@@ -35,9 +35,12 @@ MODULES = (
     'hotspot_config.py',
     'helper_cli.py',
 )
-MANAGER = Path('/usr/local/bin/gsconnect-helper')
-HELPER = Path('/usr/local/sbin/gsconnect-hotspot')
-LIB = Path('/usr/local/lib/gsconnect-hotspot')
+PACKAGE_LIB = Path('/usr/lib/gsconnect-helper')
+PACKAGED = Path(__file__).resolve().parent == PACKAGE_LIB
+PACKAGE_SETTINGS = Path('/etc/gsconnect-helper.conf')
+LIB = PACKAGE_LIB if PACKAGED else Path('/usr/local/lib/gsconnect-hotspot')
+HELPER = LIB / 'gsconnect-hotspot' if PACKAGED else Path('/usr/local/sbin/gsconnect-hotspot')
+MANAGER = Path('/usr/bin/gsconnect-helper' if PACKAGED else '/usr/local/bin/gsconnect-helper')
 RUNTIME_DIR = Path('/run/gsconnect-hotspot')
 DISPATCHER = Path('/etc/NetworkManager/dispatcher.d/90-gsconnect-hotspot')
 OLD_UNIT = Path('/etc/systemd/system/gsconnect-hotspot-cleanup.service')
@@ -172,6 +175,26 @@ def check_secure_directory(path):
         )
 
 
+def settings_path():
+    return PACKAGE_SETTINGS if PACKAGED else LIB / SETTINGS
+
+
+def managed_files():
+    # dpkg owns its executables. Only a source install copies or removes code.
+    if PACKAGED:
+        return [settings_path()]
+    return [settings_path(), HELPER, MANAGER, *(LIB / name for name in MODULES)]
+
+
+def check_service_owner():
+    unit = SYSTEMD / SERVICE
+    owned_file(unit)
+    if unit.exists() and f'ExecStart={HELPER} watch' not in unit.read_text().splitlines():
+        raise RuntimeError(
+            'A different installation owns this service. Remove it using its original installer first.'
+        )
+
+
 def check_install_directories():
     for path in (LIB.parent, HELPER.parent, MANAGER.parent, SYSTEMD, DISPATCHER.parent):
         # Validate ancestors too, so an untrusted user cannot replace a parent.
@@ -289,12 +312,11 @@ def preflight(profile):
     if not profile.resolve(addresses, gateway):
         raise RuntimeError('Select a different host on the same IPv4 subnet or a private phone gateway')
     check_install_directories()
+    check_service_owner()
     for path in [
-        HELPER,
-        MANAGER,
+        *managed_files(),
         OLD_UNIT,
         *old_hook_paths(),
-        *(LIB / name for name in (*MODULES, SETTINGS)),
         *(SYSTEMD / name for name in (REFRESH, CLOSE, TIMER, SERVICE)),
     ]:
         owned_file(path)
@@ -323,7 +345,8 @@ def preflight(profile):
 def install(profile):
     preflight(profile)
     print('Kernel preflight passed. Configuring hotspot access.', flush=True)
-    create_library_directory()
+    if not PACKAGED:
+        create_library_directory()
     # The old required service is detached without stopping/restarting networking.
     detach_old_startup_dependency()
     stop_feature_units()
@@ -331,14 +354,14 @@ def install(profile):
         firewall = runtime.Firewall(interface=profile.interface)
         firewall.ensure_guard(replace=True)
         firewall.close()
-        for name in MODULES:
-            write_root_file(LIB / name, Path(__file__).with_name(name).read_bytes(), 0o644)
+        if not PACKAGED:
+            for name in MODULES:
+                write_root_file(LIB / name, Path(__file__).with_name(name).read_bytes(), 0o644)
+            for path, script in ((HELPER, 'hotspot_access.py'), (MANAGER, 'helper_cli.py')):
+                launcher = f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -EsB {LIB}/{script} "$@"\n'
+                write_root_file(path, launcher.encode(), 0o755)
         settings = f'{MARKER}\n{profile.serialize()}'
-        write_root_file(LIB / SETTINGS, settings.encode(), 0o600)
-        launcher = f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -EsB {LIB}/hotspot_access.py "$@"\n'
-        write_root_file(HELPER, launcher.encode(), 0o755)
-        manager = f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -EsB {LIB}/helper_cli.py "$@"\n'
-        write_root_file(MANAGER, manager.encode(), 0o755)
+        write_root_file(settings_path(), settings.encode(), 0o600)
         write_root_file(SYSTEMD / SERVICE, service_text().encode(), 0o644)
         run(['/usr/bin/systemctl', 'daemon-reload'])
     run(['/usr/bin/systemctl', 'enable', '--now', SERVICE])
@@ -365,7 +388,8 @@ def verify_install():
 def remove():
     # Check all destinations before stopping a service or removing any file.
     check_install_directories()
-    for path in [HELPER, MANAGER, *(LIB / name for name in (*MODULES, SETTINGS))]:
+    check_service_owner()
+    for path in managed_files():
         owned_file(path)
     for name in (TIMER, REFRESH, CLOSE, SERVICE):
         owned_file(SYSTEMD / name)
@@ -375,18 +399,19 @@ def remove():
         runtime.Firewall().remove()
         (SYSTEMD / SERVICE).unlink(missing_ok=True)
         run(['/usr/bin/systemctl', 'daemon-reload'])
-        for name in (*MODULES, SETTINGS):
-            (LIB / name).unlink(missing_ok=True)
-        HELPER.unlink(missing_ok=True)
-        MANAGER.unlink(missing_ok=True)
+        for path in managed_files():
+            path.unlink(missing_ok=True)
     print('Removed GSConnect network access. Existing UFW rules remain in place.')
 
 
 def status():
+    if not settings_path().exists():
+        print('No configuration found. Run gsconnect-helper configure.')
+        return
     firewall = runtime.Firewall()
     sets = firewall.guard()
     _, rules, jumps = firewall.snapshot()
-    profile = hotspot_config.NetworkProfile.read(LIB / SETTINGS)
+    profile = hotspot_config.NetworkProfile.read(settings_path())
     print('Service:', service_state())
     print('Interface:', profile.interface)
     print('Peer:', profile.peer)
@@ -557,11 +582,11 @@ def main():
                 )
             import hotspot_events
 
-            settings = hotspot_config.NetworkProfile.read(LIB / SETTINGS)
+            settings = hotspot_config.NetworkProfile.read(settings_path())
             hotspot_events.watch(settings, mutation_lock, cleanup_transaction=cleanup_lock)
         elif action in ('pause', 'resume'):
             unit = SYSTEMD / SERVICE
-            owned_file(unit)
+            check_service_owner()
             if not unit.exists():
                 raise RuntimeError('Run gsconnect-helper configure first.')
             operation = 'stop' if action == 'pause' else 'start'

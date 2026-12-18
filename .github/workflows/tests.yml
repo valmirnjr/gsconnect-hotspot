@@ -18,3 +18,10 @@ jobs:
           sudo apt-get install -y python3-gi gir1.2-nm-1.0 ufw
       - name: Run unprivileged tests
         run: PYTHONPATH=src /usr/bin/python3 -B -m unittest discover -s tests -v
+      - name: Build Debian package
+        run: ./packaging/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gsconnect-helper-deb
+          path: dist/*.deb
+          if-no-files-found: error

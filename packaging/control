@@ -1,0 +1,11 @@
+Package: gsconnect-helper
+Version: 0.1.0
+Architecture: all
+Section: net
+Priority: optional
+Maintainer: valmirnjr <valmirnjr@users.noreply.github.com>
+Depends: python3 (>= 3.10), python3-gi, gir1.2-nm-1.0, network-manager, ufw, nftables, iptables, iproute2, util-linux, systemd, sudo
+Description: Configure GSConnect firewall access on a trusted local network
+ Select a phone on a shared IPv4 network or use a phone hotspot.
+ Run gsconnect-helper configure to select a network and enable the service.
+ An active UFW firewall, GSConnect and the phone app are required.

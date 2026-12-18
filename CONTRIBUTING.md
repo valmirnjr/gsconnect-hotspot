@@ -1,6 +1,32 @@
 # Contributing to GSConnect Network Helper
 
-Start with the [setup requirements](README.md#setup). The tests use the system
+## Advanced setup
+
+For scripted installations, set `DEVICE` and `PROFILE` to the interface and
+UUID shown by `nmcli -f NAME,UUID,DEVICE connection show --active`. Set `PEER`
+to the phone’s IPv4 address or use `gateway` only for a phone hotspot.
+
+```sh
+sudo /usr/bin/python3 -EsB src/hotspot_access.py check --interface "$DEVICE" --profile "$PROFILE" --peer "$PEER"
+sudo /usr/bin/python3 -EsB src/hotspot_access.py install --interface "$DEVICE" --profile "$PROFILE" --peer "$PEER"
+```
+
+`check` tests packets in an isolated network namespace. Installation repeats
+the checks before changing host firewall rules. Source installations copy
+code into `/usr/local/lib/gsconnect-hotspot`. Use `gsconnect-helper remove`
+before switching installation methods.
+
+## Building the Ubuntu package
+
+Run `./packaging/build-deb.sh` with `dpkg-deb` installed. The resulting
+architecture-independent package is in `dist/`. Installing it provides the
+command and a terminal launcher. Configuration creates the systemd service
+and root-only `/etc/gsconnect-helper.conf`. Removing the package runs cleanup
+for that installation only. Never include generated settings in an archive.
+
+## Running tests
+
+Start with the [setup requirements](README.md#requirements). The tests use the system
 Python, UFW’s rule parser, and real libnm bindings. They run without root,
 a connected phone, an active firewall, or a running systemd service.
 
@@ -16,6 +42,7 @@ GitHub Actions runs the full suite on Ubuntu. If you have Ruff, run
 
 | File | Responsibility | A good starting point |
 | --- | --- | --- |
+| [helper_cli.py](src/helper_cli.py) | Discover networks, guide setup and dispatch management commands | `configure` |
 | [hotspot_config.py](src/hotspot_config.py) | Select the interface, profile and on-link peer | `NetworkProfile.resolve` |
 | [hotspot_access.py](src/hotspot_access.py) | CLI, UFW checks, isolated packet test, files and systemd lifecycle | `preflight`, `install`, `remove` |
 | [hotspot_events.py](src/hotspot_events.py) | Bind signals, observe NetworkManager, coalesce events and manage shutdown | `NMSource.snapshot`, `EventController.apply` |
@@ -49,7 +76,7 @@ For changes to privileged behavior, use a disposable Linux system with console
 access. The unit tests simulate kernel commands. They cannot prove a real
 firewall accepts the generated rules.
 
-1. Follow the README through `check`. Verify UFW’s persistent rules are unchanged.
+1. Run the advanced `check` command. Verify UFW’s persistent rules are unchanged.
 2. Install with a fixed phone address on a shared LAN. Confirm discovery and
    remote input, then check that the router has no exception. Repeat on a phone
    hotspot with `--peer gateway`.
@@ -58,5 +85,7 @@ firewall accepts the generated rules.
 4. Stop the service and confirm closure. Start it again and confirm recovery.
 5. Remove it. Compare UFW policy with the baseline and check that the helper’s
    table, chain, systemd unit and installed files are gone.
+6. Repeat with the other installation method. On a packaged install, also
+   verify that APT removal cleans up an active service.
 
 Contributions are licensed under [GPL-3.0-only](LICENSE).

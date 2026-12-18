@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+# A separate source install can have the same unit name. Match its launcher too.
+unit=/etc/systemd/system/gsconnect-hotspot.service
+helper=/usr/lib/gsconnect-helper/gsconnect-hotspot
+if [ "$1" = remove ]; then
+    if [ -f "$unit" ]; then
+        if grep -Fqx "ExecStart=$helper watch" "$unit"; then
+            "$helper" remove
+        fi
+    elif [ -f /etc/gsconnect-helper.conf ]; then
+        "$helper" remove
+    fi
+fi
