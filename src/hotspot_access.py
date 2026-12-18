@@ -332,8 +332,20 @@ def install(profile):
         write_root_file(SYSTEMD / SERVICE, service_text().encode(), 0o644)
         run(['/usr/bin/systemctl', 'daemon-reload'])
     run(['/usr/bin/systemctl', 'enable', '--now', SERVICE])
-    print('Installed event listener. No periodic checker or lease renewal is configured.')
-    print('Crash cleanup relies on systemd. Access has no automatic expiry.')
+    verify_install()
+    print('Service active. The firewall allows the configured phone address.')
+
+
+def verify_install():
+    active = run(['/usr/bin/systemctl', 'show', '--property=ActiveState', '--value', SERVICE])
+    firewall = runtime.Firewall()
+    sets = firewall.guard()
+    _, _, jumps = firewall.snapshot()
+    if active != 'active' or not sets or not all(s.get('elem') for s in sets.values()) or len(jumps) != 1:
+        raise RuntimeError(
+            'Files installed, but phone access could not be verified. Check the network and '
+            'run journalctl -u gsconnect-hotspot.service -b -n 50.'
+        )
 
 
 def remove():

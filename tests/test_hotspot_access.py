@@ -323,6 +323,7 @@ class ControllerTests(unittest.TestCase):
             patch.object(app.sys, 'argv', argv),
             patch.object(app.os, 'geteuid', return_value=0),
             patch.object(app, 'preflight') as check,
+            patch.object(app, 'verify_install') as verify,
             patch.object(app, 'check_install_directories'),
             patch.object(app, 'check_secure_directory'),
             patch.object(app.os, 'fchown'),
@@ -334,6 +335,7 @@ class ControllerTests(unittest.TestCase):
         ):
             app.main()
             check.assert_called_once_with(config)
+            verify.assert_called_once_with()
             firewall.assert_called_once_with(interface='enp3s0')
             run.assert_called_with(['/usr/bin/systemctl', 'enable', '--now', app.SERVICE])
             for name in app.MODULES:
