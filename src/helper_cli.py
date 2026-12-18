@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
+import helper_automation as automation
 import hotspot_access as app
 from hotspot_config import NetworkProfile, host_address, validate_interface
 
@@ -104,10 +105,21 @@ def configure():
     print('Pair the devices in KDE Connect and try Remote Input.')
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        prog='gsconnect-helper', description='Configure GSConnect network access.'
+class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        if self.json_errors:
+            raise ValueError(message)
+        super().error(message)
+
+    json_errors = False
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    parser = CommandParser(
+        allow_abbrev=False, prog='gsconnect-helper', description='Configure GSConnect network access.'
     )
+    parser.add_argument('--json', action='store_true', help='print one JSON report without prompts')
     actions = parser.add_subparsers(dest='action', required=True)
     actions.add_parser('configure', help='install or change the trusted network and phone')
     actions.add_parser('status', help='show service and firewall state')
@@ -115,7 +127,23 @@ def main():
     actions.add_parser('resume', help='start the configured service')
     actions.add_parser('logs', help='show recent service messages')
     actions.add_parser('remove', help='remove the service, settings and firewall rules')
-    action = parser.parse_args().action
+    for command in actions.choices.values():
+        command.allow_abbrev = False
+        command.add_argument(
+            '--json',
+            action='store_true',
+            default=argparse.SUPPRESS,
+            help='print one JSON report without prompts',
+        )
+        command.json_errors = '--json' in argv
+    parser.json_errors = '--json' in argv
+    try:
+        args = parser.parse_args(argv)
+    except ValueError:
+        return automation.emit(automation.result('INVALID_ARGUMENTS', automation.USAGE), True)
+    if args.json:
+        return automation.execute(args)
+    action = args.action
     if action == 'configure':
         configure()
     elif action == 'logs':
@@ -131,7 +159,7 @@ def main():
 
 if __name__ == '__main__':
     try:
-        main()
+        sys.exit(main())
     except (EOFError, KeyboardInterrupt):
         sys.exit('Cancelled.')
     except subprocess.CalledProcessError as error:

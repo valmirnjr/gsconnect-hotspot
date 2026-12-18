@@ -34,6 +34,7 @@ MODULES = (
     'hotspot_events.py',
     'hotspot_config.py',
     'helper_cli.py',
+    'helper_automation.py',
 )
 PACKAGE_LIB = Path('/usr/lib/gsconnect-helper')
 PACKAGED = Path(__file__).resolve().parent == PACKAGE_LIB

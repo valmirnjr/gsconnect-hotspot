@@ -1,0 +1,60 @@
+# Owned by gsconnect-phone-hotspot-v2
+# SPDX-License-Identifier: GPL-3.0-only
+"""Non-interactive commands. Never elevate, prompt, or return raw system output."""
+
+import io
+import json
+import os
+import subprocess
+from contextlib import redirect_stdout
+
+import hotspot_access as app
+
+SUCCESS, FAILED, USAGE, PRIVILEGE, BLOCKED = range(5)
+
+
+def result(code, status=SUCCESS, **fields):
+    return {'schema_version': 1, 'ok': status == SUCCESS, 'exit_code': status, 'code': code, **fields}
+
+
+def emit(report, as_json):
+    if as_json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        print(report['code'])
+        for key, value in report.items():
+            if key not in ('schema_version', 'ok', 'exit_code', 'code') and value is not None:
+                if isinstance(value, list):
+                    value = ', '.join(value) or 'none'
+                print(f'{key.replace("_", " ").capitalize()}: {value}')
+    return report['exit_code']
+
+
+def status():
+    if not app.settings_path().exists():
+        return result('NOT_CONFIGURED', configured=False)
+    if os.geteuid():
+        return result('ROOT_REQUIRED', PRIVILEGE, configured=True)
+    return result('STATUS', configured=True, service=app.service_state(), access=app.access_state())
+
+
+def dispatch(args):
+    if args.action == 'status':
+        return status()
+    return result('INVALID_ARGUMENTS', USAGE)
+
+
+def execute(args):
+    try:
+        with redirect_stdout(io.StringIO()):
+            report = dispatch(args)
+    except PermissionError:
+        report = result('ROOT_REQUIRED', PRIVILEGE)
+    except (ImportError, FileNotFoundError):
+        report = result('MISSING_DEPENDENCY', BLOCKED)
+    except subprocess.TimeoutExpired:
+        report = result('TIMEOUT', FAILED)
+    except Exception:
+        # Library and command failures can contain connection IDs, names or IPs.
+        report = result('OPERATION_FAILED', FAILED)
+    return emit(report, args.json)
