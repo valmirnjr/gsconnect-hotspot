@@ -121,13 +121,20 @@ def main(argv=None):
     )
     parser.add_argument('--json', action='store_true', help='print one JSON report without prompts')
     actions = parser.add_subparsers(dest='action', required=True)
-    actions.add_parser('configure', help='install or change the trusted network and phone')
+    setup = actions.add_parser('configure', help='install or change the trusted network and phone')
+    setup.add_argument('--interface', help='network interface for unattended setup')
+    setup.add_argument('--profile', help='NetworkManager UUID for unattended setup')
+    setup.add_argument('--peer', help='phone IPv4 address or gateway for a phone hotspot')
     actions.add_parser('status', help='show service and firewall state')
     actions.add_parser('pause', help='close access until resumed or rebooted')
     actions.add_parser('resume', help='start the configured service')
     actions.add_parser('logs', help='show recent service messages')
-    actions.add_parser('remove', help='remove the service, settings and firewall rules')
-    for command in actions.choices.values():
+    removal = actions.add_parser('remove', help='remove the service, settings and firewall rules')
+    removal.add_argument('--yes', action='store_true', help='confirm unattended removal')
+    for name, command in actions.choices.items():
+        if name == 'logs':
+            continue
+        command.add_argument('--non-interactive', action='store_true', help='never prompt or invoke sudo')
         command.allow_abbrev = False
         command.add_argument(
             '--json',
@@ -141,7 +148,11 @@ def main(argv=None):
         args = parser.parse_args(argv)
     except ValueError:
         return automation.emit(automation.result('INVALID_ARGUMENTS', automation.USAGE), True)
-    if args.json:
+    explicit = any(getattr(args, field, None) is not None for field in ('interface', 'profile', 'peer'))
+    unattended = args.json or getattr(args, 'non_interactive', False) or getattr(args, 'yes', False)
+    if explicit and not unattended:
+        parser.error('Use --non-interactive with explicit network settings.')
+    if unattended:
         return automation.execute(args)
     action = args.action
     if action == 'configure':

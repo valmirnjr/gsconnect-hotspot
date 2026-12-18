@@ -9,6 +9,7 @@ import subprocess
 from contextlib import redirect_stdout
 
 import hotspot_access as app
+from hotspot_config import NetworkProfile
 
 SUCCESS, FAILED, USAGE, PRIVILEGE, BLOCKED = range(5)
 
@@ -41,6 +42,36 @@ def status():
 def dispatch(args):
     if args.action == 'status':
         return status()
+    if args.action == 'configure':
+        if not (args.interface and args.profile and args.peer):
+            return result('NETWORK_ARGUMENTS_REQUIRED', USAGE)
+        try:
+            profile = NetworkProfile(args.interface, args.profile, args.peer)
+        except ValueError:
+            return result('INVALID_NETWORK_SETTINGS', USAGE)
+        if os.geteuid():
+            return result('ROOT_REQUIRED', PRIVILEGE)
+        changed = app.main(
+            [
+                'install',
+                '--interface',
+                profile.interface,
+                '--profile',
+                profile.profile_uuid,
+                '--peer',
+                profile.peer,
+            ]
+        )
+        return result('CONFIGURED' if changed else 'UNCHANGED', changed=changed)
+    if args.action in ('pause', 'resume', 'remove'):
+        if args.action == 'remove' and not args.yes:
+            return result('CONFIRMATION_REQUIRED', USAGE)
+        if os.geteuid():
+            return result('ROOT_REQUIRED', PRIVILEGE)
+        if not app.settings_path().exists() and not (app.SYSTEMD / app.SERVICE).exists():
+            return result('NOT_CONFIGURED', BLOCKED)
+        app.main([args.action])
+        return result({'pause': 'PAUSED', 'resume': 'RESUMED', 'remove': 'REMOVED'}[args.action])
     return result('INVALID_ARGUMENTS', USAGE)
 
 

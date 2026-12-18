@@ -62,3 +62,54 @@ class AutomationTests(unittest.TestCase):
             self.assertNotIn('secret', str(self.report('status', expected=1)))
         with patch.object(app, 'service_state', side_effect=subprocess.TimeoutExpired('secret', 1)):
             self.assertEqual(self.report('status', expected=1)['code'], 'TIMEOUT')
+
+    def network(self):
+        return [
+            'configure',
+            '--interface',
+            'wlan0',
+            '--profile',
+            '12345678-1234-4234-8234-123456789abc',
+            '--peer',
+            '192.168.1.7',
+        ]
+
+    def test_reject_invalid_or_incomplete_inputs_before_escalation(self):
+        self.uid.return_value = 1000
+        with patch.object(app, 'main') as privileged:
+            self.report('configure', expected=2)
+            self.report(*self.network()[:-1], '224.0.0.1', expected=2)
+            self.report(*self.network(), expected=3)
+            self.report('remove', expected=2)
+            self.report('remove', '--yes', expected=3)
+            privileged.assert_not_called()
+
+    def test_configuration_uses_locked_install_path_and_suppresses_chatter(self):
+        def install(_):
+            print('private details')
+            return True
+
+        with patch.object(app, 'install', side_effect=install) as apply:
+            data = self.report(*self.network(), '--non-interactive')
+            self.assertTrue(data['changed'])
+            self.assertEqual(apply.call_args.args[0].peer, '192.168.1.7')
+            self.assertTrue((self.root / 'run/admin.lock').exists())
+
+    def test_unchanged_result(self):
+        with (
+            patch.object(app, 'preflight'),
+            patch.object(app, 'configuration_current', return_value=True),
+            patch.object(app, 'stop_feature_units') as stop,
+        ):
+            self.assertFalse(self.report(*self.network())['changed'])
+            stop.assert_not_called()
+
+    def test_unattended_management(self):
+        self.config.touch()
+        with patch.object(app, 'main') as privileged:
+            self.report('remove', expected=2)
+            privileged.assert_not_called()
+            for action in ('pause', 'resume', 'remove'):
+                args = ['--yes'] if action == 'remove' else []
+                self.report(action, *args)
+                privileged.assert_called_with([action])

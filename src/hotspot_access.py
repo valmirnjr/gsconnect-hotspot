@@ -343,11 +343,43 @@ def preflight(profile):
         ],
         check=True,
         timeout=25,
+        capture_output=True,
     )
+
+
+def launcher_text(script):
+    return f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -EsB {LIB}/{script} "$@"\n'
+
+
+def configuration_current(profile):
+    """Compare managed content as well as settings so source upgrades still apply."""
+    try:
+        settings = settings_path()
+        if (
+            settings.read_text() != f'{MARKER}\n{profile.serialize()}'
+            or stat.S_IMODE(settings.stat().st_mode) != 0o600
+        ):
+            return False
+        if (SYSTEMD / SERVICE).read_text() != service_text():
+            return False
+        if not PACKAGED:
+            for name in MODULES:
+                if (LIB / name).read_bytes() != Path(__file__).with_name(name).read_bytes():
+                    return False
+            for path, script in ((HELPER, 'hotspot_access.py'), (MANAGER, 'helper_cli.py')):
+                if path.read_text() != launcher_text(script) or not os.access(path, os.X_OK):
+                    return False
+    except FileNotFoundError:
+        return False
+    enabled = run(['/usr/bin/systemctl', 'show', '--property=UnitFileState', '--value', SERVICE])
+    return enabled == 'enabled' and service_state() == 'active' and access_state() == 'allowed'
 
 
 def install(profile):
     preflight(profile)
+    if configuration_current(profile):
+        print('Already configured. Service active.')
+        return False
     print('Kernel preflight passed. Configuring hotspot access.', flush=True)
     if not PACKAGED:
         create_library_directory()
@@ -362,8 +394,7 @@ def install(profile):
             for name in MODULES:
                 write_root_file(LIB / name, Path(__file__).with_name(name).read_bytes(), 0o644)
             for path, script in ((HELPER, 'hotspot_access.py'), (MANAGER, 'helper_cli.py')):
-                launcher = f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -EsB {LIB}/{script} "$@"\n'
-                write_root_file(path, launcher.encode(), 0o755)
+                write_root_file(path, launcher_text(script).encode(), 0o755)
         settings = f'{MARKER}\n{profile.serialize()}'
         write_root_file(settings_path(), settings.encode(), 0o600)
         write_root_file(SYSTEMD / SERVICE, service_text().encode(), 0o644)
@@ -371,6 +402,7 @@ def install(profile):
     run(['/usr/bin/systemctl', 'enable', '--now', SERVICE])
     verify_install()
     print('Service active. The firewall allows the configured phone address.')
+    return True
 
 
 def service_state():
@@ -558,8 +590,8 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
-def main():
-    args = parse_args(sys.argv[1:])
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
     action = args.action or 'status'
     if action in ('check', 'install'):
         profile = hotspot_config.NetworkProfile(args.interface, args.profile, args.peer)
@@ -588,7 +620,7 @@ def main():
         except BlockingIOError:
             raise RuntimeError(f'Hotspot update is busy; retry {action} shortly')
         if action == 'install':
-            install(profile)
+            return install(profile)
         elif action == 'watch':
             if not os.environ.get('NOTIFY_SOCKET') or not os.environ.get('INVOCATION_ID'):
                 raise RuntimeError(
