@@ -1,0 +1,20 @@
+name: Tests
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install system Python bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-nm-1.0 ufw
+      - name: Run unprivileged tests
+        run: PYTHONPATH=src /usr/bin/python3 -B -m unittest discover -s tests -v

@@ -1,0 +1,543 @@
+#!/usr/bin/python3
+# Owned by gsconnect-phone-hotspot-v2
+# SPDX-License-Identifier: GPL-3.0-only
+"""Event-driven GSConnect network access with runtime-only firewall rules.
+
+Install: sudo /usr/bin/python3 hotspot_access.py install --interface DEVICE --profile UUID --peer ADDRESS
+Remove:  sudo /usr/local/sbin/gsconnect-hotspot remove
+"""
+
+import argparse
+import fcntl
+import gettext
+import os
+import re
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import hotspot_config
+import hotspot_firewall as runtime
+
+gettext.install('ufw')
+ufw = None  # Installation-only dependency; crash cleanup does not need UFW/GI.
+
+SETTINGS = 'hotspot.conf'
+MODULES = ('hotspot_access.py', 'hotspot_firewall.py', 'hotspot_events.py', 'hotspot_config.py')
+HELPER = Path('/usr/local/sbin/gsconnect-hotspot')
+LIB = Path('/usr/local/lib/gsconnect-hotspot')
+RUNTIME_DIR = Path('/run/gsconnect-hotspot')
+DISPATCHER = Path('/etc/NetworkManager/dispatcher.d/90-gsconnect-hotspot')
+OLD_UNIT = Path('/etc/systemd/system/gsconnect-hotspot-cleanup.service')
+SYSTEMD = Path('/etc/systemd/system')
+REFRESH = 'gsconnect-hotspot-refresh.service'
+CLOSE = 'gsconnect-hotspot-close.service'
+TIMER = 'gsconnect-hotspot.timer'
+SERVICE = 'gsconnect-hotspot.service'
+MARKER = '# Owned by ' + runtime.OWNER
+CLEANUP_LOCK_WAIT_SECONDS = 5
+
+
+def run(arguments, payload=None):
+    if arguments[0] == '/usr/bin/systemctl':
+        # Cover startup and BOTH main-process and post-exit shutdown phases.
+        return runtime.execute(arguments, payload, timeout=90)
+    return runtime.execute(arguments, payload)
+
+
+def nm(*arguments):
+    return run(['/usr/bin/nmcli', '--wait', '1', *arguments])
+
+
+@contextmanager
+def ufw_lock():
+    # Serialize the preflight inventory with UFW updates.
+    with open('/run/ufw.lock', 'a') as lock:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('UFW is busy; try installation again shortly')
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.lockf(lock, fcntl.LOCK_UN)
+
+
+def inventory():
+    load_ufw()
+    with ufw_lock():
+        return ufw.frontend.UFWFrontend(False).backend.get_rules()
+
+
+def load_ufw():
+    global ufw
+    if ufw is None:
+        import ufw.frontend
+    return ufw
+
+
+@contextmanager
+def mutation_lock(wait_seconds=0):
+    RUNTIME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (RUNTIME_DIR / 'lock').open('a') as lock:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError('Another firewall update is running; retry shortly')
+                time.sleep(min(0.05, remaining))
+        yield
+
+
+def cleanup_lock():
+    # Retry only during shutdown/explicit closure, never as background polling.
+    return mutation_lock(wait_seconds=CLEANUP_LOCK_WAIT_SECONDS)
+
+
+def overlaps_feature(entry, interface):
+    if (
+        entry.forward
+        or entry.direction != 'in'
+        or entry.action not in ('allow', 'limit')
+        or entry.interface_in not in ('', interface)
+    ):
+        return False
+    if entry.protocol not in ('tcp', 'udp', 'any'):
+        return False
+    low, high = (1716, 1716) if entry.protocol == 'udp' else (1716, 1764)
+    if entry.dport == 'any':
+        return True
+    try:
+        for part in entry.dport.split(','):
+            ends = list(map(int, part.split(':')))
+            if ends[0] <= high and ends[-1] >= low:
+                return True
+        return False
+    except ValueError:
+        return True
+
+
+def audit_existing_policy(interface):
+    for entry in inventory():
+        if overlaps_feature(entry, interface):
+            raise RuntimeError(
+                'An unrelated rule already allows GSConnect ports on the selected interface. '
+                'It was preserved; inspect sudo ufw status numbered before installation.'
+            )
+
+
+def write_root_file(path, content, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        output.write(content)
+        output.flush()
+        os.fchmod(output.fileno(), mode)
+        os.fchown(output.fileno(), 0, 0)
+        os.fsync(output.fileno())
+    temporary.replace(path)
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def check_secure_directory(path):
+    info = path.stat()
+    if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError(
+            f'Unsafe installation directory (must be root-owned and not group/world-writable): {path}'
+        )
+
+
+def check_install_directories():
+    for path in (LIB.parent, HELPER.parent, SYSTEMD, DISPATCHER.parent):
+        # Validate ancestors too, so an untrusted user cannot replace a parent.
+        for ancestor in (path, *path.parents):
+            check_secure_directory(ancestor)
+    if LIB.exists() or LIB.is_symlink():
+        if LIB.is_symlink():
+            raise RuntimeError('The private helper library must not be a symlink')
+        check_secure_directory(LIB)
+
+
+def create_library_directory():
+    if not LIB.exists():
+        LIB.mkdir(mode=0o755)
+        LIB.chmod(0o755)
+    check_secure_directory(LIB)
+
+
+def old_hook_paths():
+    return [
+        DISPATCHER,
+        DISPATCHER.parent / 'pre-up.d' / DISPATCHER.name,
+        DISPATCHER.parent / 'pre-down.d' / DISPATCHER.name,
+    ]
+
+
+def owned_file(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise RuntimeError(f'Refusing to replace an unrelated file: {path}')
+    if not path.exists():
+        return
+    text = path.read_text()
+    old_hook = f'#!/bin/sh\nexec {HELPER} dispatcher "$1" "$2"\n'
+    old_unit = 'Description=Clear stale GSConnect hotspot firewall rules before networking'
+    if path in old_hook_paths() and text == old_hook:
+        return
+    if path == OLD_UNIT and old_unit in text.splitlines():
+        return
+    if MARKER not in text.splitlines()[:3]:
+        raise RuntimeError(f'Refusing to replace an unrelated file: {path}')
+
+
+def detach_old_startup_dependency():
+    if OLD_UNIT.exists():
+        owned_file(OLD_UNIT)
+        # Do NOT stop the required service: that could stop NetworkManager.
+        run(['/usr/bin/systemctl', 'disable', OLD_UNIT.name])
+        OLD_UNIT.unlink()
+    for path in old_hook_paths():
+        if path.exists():
+            owned_file(path)
+            path.unlink()
+    run(['/usr/bin/systemctl', 'daemon-reload'])
+
+
+def service_text():
+    return f"""{MARKER}
+[Unit]
+Description=Manage GSConnect access on a trusted network
+After=NetworkManager.service ufw.service
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+Type=notify
+ExecStart={HELPER} watch
+ExecStopPost={HELPER} close
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=15s
+# Allow 5s of lock contention plus the bounded firewall cleanup commands.
+TimeoutStopSec=30s
+KillMode=control-group
+RuntimeDirectory=gsconnect-hotspot
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def stop_feature_units():
+    # Stop before taking the mutation lock: ExecStopPost also needs that lock.
+    if (SYSTEMD / SERVICE).exists():
+        run(['/usr/bin/systemctl', 'disable', '--now', SERVICE])
+    if (SYSTEMD / TIMER).exists():
+        run(['/usr/bin/systemctl', 'disable', '--now', TIMER])
+    for name in (REFRESH, CLOSE):
+        if (SYSTEMD / name).exists():
+            run(['/usr/bin/systemctl', 'stop', name])
+    for name in (TIMER, REFRESH, CLOSE):
+        (SYSTEMD / name).unlink(missing_ok=True)
+
+
+def preflight(profile):
+    import hotspot_events
+
+    hotspot_events.load_gi()  # Verify the listener dependency before changing files.
+    if not run(['/usr/sbin/ufw', 'status']).startswith('Status: active'):
+        raise RuntimeError('UFW must already be enabled; its global policy was not changed')
+    active = nm('--terse', '--fields', 'UUID,DEVICE', 'connection', 'show', '--active')
+    if f'{profile.profile_uuid}:{profile.interface}' not in active.splitlines():
+        raise RuntimeError('Connect to the selected NetworkManager profile on the specified interface first')
+    addresses = nm('--get-values', 'IP4.ADDRESS', 'device', 'show', profile.interface).splitlines()
+    gateway = None
+    if profile.peer == 'gateway':
+        gateway = nm('--get-values', 'IP4.GATEWAY', 'device', 'show', profile.interface)
+    if not profile.resolve(addresses, gateway):
+        raise RuntimeError('Select a different host on the same IPv4 subnet or a private phone gateway')
+    check_install_directories()
+    for path in [
+        HELPER,
+        OLD_UNIT,
+        *old_hook_paths(),
+        *(LIB / name for name in (*MODULES, SETTINGS)),
+        *(SYSTEMD / name for name in (REFRESH, CLOSE, TIMER, SERVICE)),
+    ]:
+        owned_file(path)
+    audit_existing_policy(profile.interface)
+    print('Checking guarded access and closure in an isolated network namespace...', flush=True)
+    parent_namespace = os.readlink('/proc/self/ns/net')
+    # Only the isolated child may run the destructive kernel preflight.
+    import subprocess
+
+    subprocess.run(
+        [
+            '/usr/bin/unshare',
+            '--net',
+            '/usr/bin/python3',
+            '-B',
+            str(Path(__file__).resolve()),
+            'kernel-check',
+            parent_namespace,
+            profile.interface,
+        ],
+        check=True,
+        timeout=25,
+    )
+
+
+def install(profile):
+    preflight(profile)
+    print('Kernel preflight passed. Configuring hotspot access.', flush=True)
+    create_library_directory()
+    # The old required service is detached without stopping/restarting networking.
+    detach_old_startup_dependency()
+    stop_feature_units()
+    with mutation_lock():
+        firewall = runtime.Firewall(interface=profile.interface)
+        firewall.ensure_guard(replace=True)
+        firewall.close()
+        for name in MODULES:
+            write_root_file(LIB / name, Path(__file__).with_name(name).read_bytes(), 0o644)
+        settings = f'{MARKER}\n{profile.serialize()}'
+        write_root_file(LIB / SETTINGS, settings.encode(), 0o600)
+        launcher = f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -B {LIB}/hotspot_access.py "$@"\n'
+        write_root_file(HELPER, launcher.encode(), 0o755)
+        write_root_file(SYSTEMD / SERVICE, service_text().encode(), 0o644)
+        run(['/usr/bin/systemctl', 'daemon-reload'])
+    run(['/usr/bin/systemctl', 'enable', '--now', SERVICE])
+    print('Installed event listener. No periodic checker or lease renewal is configured.')
+    print('Crash cleanup relies on systemd. Access has no automatic expiry.')
+
+
+def remove():
+    # Check all destinations before stopping a service or removing any file.
+    check_install_directories()
+    for path in [HELPER, *(LIB / name for name in (*MODULES, SETTINGS))]:
+        owned_file(path)
+    for name in (TIMER, REFRESH, CLOSE, SERVICE):
+        owned_file(SYSTEMD / name)
+    detach_old_startup_dependency()
+    stop_feature_units()
+    with mutation_lock():
+        runtime.Firewall().remove()
+        (SYSTEMD / SERVICE).unlink(missing_ok=True)
+        run(['/usr/bin/systemctl', 'daemon-reload'])
+        for name in (*MODULES, SETTINGS):
+            (LIB / name).unlink(missing_ok=True)
+        HELPER.unlink(missing_ok=True)
+    print('Removed automatic hotspot access; ordinary firewall policy remains.')
+
+
+def status():
+    firewall = runtime.Firewall()
+    sets = firewall.guard()
+    _, rules, jumps = firewall.snapshot()
+    profile = hotspot_config.NetworkProfile.read(LIB / SETTINGS)
+    print('Profile:', profile.profile_uuid)
+    print('Interface:', profile.interface)
+    print('Peer:', profile.peer)
+    print('Kernel guard:', 'present' if sets is not None else 'absent')
+    print('Authorized peers:', {name: bool(value.get('elem')) for name, value in (sets or {}).items()})
+    print('Runtime bridge rules:', len(rules), 'UFW jumps:', len(jumps))
+    print('Event-driven mode; no periodic checker and no automatic expiry.')
+
+
+def checksum(data):
+    if len(data) % 2:
+        data += b'\0'
+    total = sum(struct.unpack('!' + 'H' * (len(data) // 2), data))
+    total = (total & 0xFFFF) + (total >> 16)
+    total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def kernel_check(parent_namespace, interface):
+    actual_parent = os.readlink(f'/proc/{os.getppid()}/ns/net')
+    if (
+        not re.fullmatch(r'net:\[\d+\]', parent_namespace)
+        or parent_namespace != actual_parent
+        or os.readlink('/proc/self/ns/net') == actual_parent
+    ):
+        raise RuntimeError('Kernel checks require a fresh isolated network namespace')
+    # Never call UFW or systemctl here: network namespaces do not isolate host files.
+    run(['/usr/sbin/ip', 'link', 'add', interface, 'type', 'veth', 'peer', 'name', 'gsc-test-peer'])
+    run(['/usr/sbin/ip', 'link', 'set', interface, 'address', '02:00:00:00:00:01'])
+    run(['/usr/sbin/ip', 'address', 'add', '10.55.0.80/24', 'dev', interface])
+    for device in (interface, 'gsc-test-peer'):
+        run(['/usr/sbin/ip', 'link', 'set', device, 'up'])
+    run([runtime.IPTABLES, '-N', 'ufw-user-input'])
+    run(
+        [
+            runtime.IPTABLES,
+            '-A',
+            'INPUT',
+            '-m',
+            'conntrack',
+            '--ctstate',
+            'ESTABLISHED,RELATED',
+            '-j',
+            'ACCEPT',
+        ]
+    )
+    run([runtime.IPTABLES, '-A', 'INPUT', '-j', 'ufw-user-input'])
+    run([runtime.IPTABLES, '-P', 'INPUT', 'DROP'])
+    firewall = runtime.Firewall(interface=interface)
+    state = {'interface': interface, 'phone': '10.55.0.1', 'laptop': '10.55.0.80'}
+    firewall.ensure_guard()
+    firewall.set_bridge(state)
+    payload = b'GSConnect isolated firewall check'
+    udp = struct.pack('!HHHH', 40000, 1716, 8 + len(payload), 0) + payload
+    header = struct.pack(
+        '!BBHHHBBH4s4s',
+        0x45,
+        0,
+        20 + len(udp),
+        1,
+        0,
+        64,
+        17,
+        0,
+        socket.inet_aton(state['phone']),
+        socket.inet_aton(state['laptop']),
+    )
+    header = header[:10] + struct.pack('!H', checksum(header)) + header[12:]
+    ethernet = bytes.fromhex('0200000000010200000000020800')
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver,
+        socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800)) as sender,
+    ):
+        receiver.bind((state['laptop'], 1716))
+        receiver.settimeout(0.25)
+        sender.bind(('gsc-test-peer', 0))
+
+        def probe(expected):
+            sender.send(ethernet + header + udp)
+            try:
+                data, _ = receiver.recvfrom(4096)
+                received = data == payload
+            except TimeoutError:
+                received = False
+            if received != expected:
+                raise RuntimeError(
+                    'Isolated packet check failed: ' + ('expected access' if expected else 'expected drop')
+                )
+
+        probe(False)
+        firewall.publish(state)
+        probe(True)
+        # A reply makes the UDP flow established, emulating UFW's early accept.
+        receiver.sendto(b'reply', (state['phone'], 40000))
+        probe(True)
+        firewall.publish(None)
+        probe(False)
+        firewall.publish(state)
+        probe(True)
+        firewall.close()
+        probe(False)
+    firewall.remove()
+    print('Kernel preflight: guarded packets, native syntax, event closure and cleanup passed.', flush=True)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description='Manage GSConnect access on a selected network.')
+    commands = parser.add_subparsers(dest='action', metavar='COMMAND')
+    network = argparse.ArgumentParser(add_help=False)
+    network.add_argument('--interface', required=True, help='network device from nmcli device status')
+    network.add_argument('--profile', required=True, help='saved NetworkManager connection UUID')
+    network.add_argument(
+        '--peer',
+        required=True,
+        metavar='IP|gateway',
+        help='phone IPv4 address, or "gateway" when the phone provides the hotspot',
+    )
+    commands.add_parser('check', parents=[network], help='check compatibility without installing')
+    commands.add_parser('install', parents=[network], help='configure and enable the systemd service')
+    commands.add_parser('status', help='show configured network and firewall state (default)')
+    commands.add_parser('close', aliases=['clear'], help='close access until the next network event')
+    commands.add_parser('remove', help='remove the service, helper and managed firewall rules')
+    commands.add_parser('watch')
+    check = commands.add_parser('kernel-check')
+    check.add_argument('parent_namespace')
+    check.add_argument('interface', type=hotspot_config.validate_interface)
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args(sys.argv[1:])
+    action = args.action or 'status'
+    if action in ('check', 'install'):
+        profile = hotspot_config.NetworkProfile(args.interface, args.profile, args.peer)
+    if os.geteuid() != 0:
+        raise RuntimeError('Run with sudo; root is required for firewall access')
+    if action == 'check':
+        preflight(profile)
+        print('Checks passed. No service installed or host firewall rules changed.')
+        return
+    if action == 'kernel-check':
+        kernel_check(args.parent_namespace, args.interface)
+        return
+    if action == 'status':
+        # A read-only, best-effort snapshot must never exclude crash cleanup.
+        status()
+        return
+    if action in ('close', 'clear'):
+        with cleanup_lock():
+            runtime.Firewall().close()
+        return
+    RUNTIME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_name = 'watch.lock' if action == 'watch' else 'admin.lock'
+    with (RUNTIME_DIR / lock_name).open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f'Hotspot update is busy; retry {action} shortly')
+        if action == 'install':
+            install(profile)
+        elif action == 'watch':
+            if not os.environ.get('NOTIFY_SOCKET') or not os.environ.get('INVOCATION_ID'):
+                raise RuntimeError(
+                    f'Start the listener with sudo systemctl start {SERVICE}; '
+                    'direct execution has no systemd crash cleanup'
+                )
+            import hotspot_events
+
+            settings = hotspot_config.NetworkProfile.read(LIB / SETTINGS)
+            hotspot_events.watch(settings, mutation_lock, cleanup_transaction=cleanup_lock)
+        elif action == 'remove':
+            remove()
+        else:
+            raise RuntimeError('Use install, close, status, or remove; systemd manages watch')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        sys.exit(f'GSConnect network setup: {error}')
