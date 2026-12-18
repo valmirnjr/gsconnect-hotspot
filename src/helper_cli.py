@@ -104,9 +104,23 @@ def main():
     parser = argparse.ArgumentParser(
         prog='gsconnect-helper', description='Configure GSConnect network access.'
     )
-    parser.add_argument('action', choices=['configure'])
-    parser.parse_args()
-    configure()
+    actions = parser.add_subparsers(dest='action', required=True)
+    actions.add_parser('configure', help='install or change the trusted network and phone')
+    actions.add_parser('status', help='show service and firewall state')
+    actions.add_parser('pause', help='close access until resumed or rebooted')
+    actions.add_parser('resume', help='start the configured service')
+    actions.add_parser('logs', help='show recent service messages')
+    actions.add_parser('remove', help='remove the service, settings and firewall rules')
+    action = parser.parse_args().action
+    if action == 'configure':
+        configure()
+    elif action == 'logs':
+        subprocess.run(['/usr/bin/journalctl', '--no-pager', '-u', app.SERVICE, '-b', '-n', '50'], check=True)
+    elif action != 'remove' or input('Remove the service and its firewall rules? [y/N] ').strip().lower() in (
+        'y',
+        'yes',
+    ):
+        admin(action)
 
 
 if __name__ == '__main__':

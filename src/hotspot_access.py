@@ -28,7 +28,14 @@ gettext.install('ufw')
 ufw = None  # Installation-only dependency; crash cleanup does not need UFW/GI.
 
 SETTINGS = 'hotspot.conf'
-MODULES = ('hotspot_access.py', 'hotspot_firewall.py', 'hotspot_events.py', 'hotspot_config.py')
+MODULES = (
+    'hotspot_access.py',
+    'hotspot_firewall.py',
+    'hotspot_events.py',
+    'hotspot_config.py',
+    'helper_cli.py',
+)
+MANAGER = Path('/usr/local/bin/gsconnect-helper')
 HELPER = Path('/usr/local/sbin/gsconnect-hotspot')
 LIB = Path('/usr/local/lib/gsconnect-hotspot')
 RUNTIME_DIR = Path('/run/gsconnect-hotspot')
@@ -166,7 +173,7 @@ def check_secure_directory(path):
 
 
 def check_install_directories():
-    for path in (LIB.parent, HELPER.parent, SYSTEMD, DISPATCHER.parent):
+    for path in (LIB.parent, HELPER.parent, MANAGER.parent, SYSTEMD, DISPATCHER.parent):
         # Validate ancestors too, so an untrusted user cannot replace a parent.
         for ancestor in (path, *path.parents):
             check_secure_directory(ancestor)
@@ -284,6 +291,7 @@ def preflight(profile):
     check_install_directories()
     for path in [
         HELPER,
+        MANAGER,
         OLD_UNIT,
         *old_hook_paths(),
         *(LIB / name for name in (*MODULES, SETTINGS)),
@@ -327,8 +335,10 @@ def install(profile):
             write_root_file(LIB / name, Path(__file__).with_name(name).read_bytes(), 0o644)
         settings = f'{MARKER}\n{profile.serialize()}'
         write_root_file(LIB / SETTINGS, settings.encode(), 0o600)
-        launcher = f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -B {LIB}/hotspot_access.py "$@"\n'
+        launcher = f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -EsB {LIB}/hotspot_access.py "$@"\n'
         write_root_file(HELPER, launcher.encode(), 0o755)
+        manager = f'#!/bin/sh\n{MARKER}\nexec /usr/bin/python3 -EsB {LIB}/helper_cli.py "$@"\n'
+        write_root_file(MANAGER, manager.encode(), 0o755)
         write_root_file(SYSTEMD / SERVICE, service_text().encode(), 0o644)
         run(['/usr/bin/systemctl', 'daemon-reload'])
     run(['/usr/bin/systemctl', 'enable', '--now', SERVICE])
@@ -336,8 +346,12 @@ def install(profile):
     print('Service active. The firewall allows the configured phone address.')
 
 
+def service_state():
+    return run(['/usr/bin/systemctl', 'show', '--property=ActiveState', '--value', SERVICE])
+
+
 def verify_install():
-    active = run(['/usr/bin/systemctl', 'show', '--property=ActiveState', '--value', SERVICE])
+    active = service_state()
     firewall = runtime.Firewall()
     sets = firewall.guard()
     _, _, jumps = firewall.snapshot()
@@ -351,7 +365,7 @@ def verify_install():
 def remove():
     # Check all destinations before stopping a service or removing any file.
     check_install_directories()
-    for path in [HELPER, *(LIB / name for name in (*MODULES, SETTINGS))]:
+    for path in [HELPER, MANAGER, *(LIB / name for name in (*MODULES, SETTINGS))]:
         owned_file(path)
     for name in (TIMER, REFRESH, CLOSE, SERVICE):
         owned_file(SYSTEMD / name)
@@ -364,7 +378,8 @@ def remove():
         for name in (*MODULES, SETTINGS):
             (LIB / name).unlink(missing_ok=True)
         HELPER.unlink(missing_ok=True)
-    print('Removed automatic hotspot access; ordinary firewall policy remains.')
+        MANAGER.unlink(missing_ok=True)
+    print('Removed GSConnect network access. Existing UFW rules remain in place.')
 
 
 def status():
@@ -372,7 +387,7 @@ def status():
     sets = firewall.guard()
     _, rules, jumps = firewall.snapshot()
     profile = hotspot_config.NetworkProfile.read(LIB / SETTINGS)
-    print('Profile:', profile.profile_uuid)
+    print('Service:', service_state())
     print('Interface:', profile.interface)
     print('Peer:', profile.peer)
     print('Kernel guard:', 'present' if sets is not None else 'absent')
@@ -494,6 +509,8 @@ def parse_args(argv):
     commands.add_parser('status', help='show configured network and firewall state (default)')
     commands.add_parser('close', aliases=['clear'], help='close access until the next network event')
     commands.add_parser('remove', help='remove the service, helper and managed firewall rules')
+    commands.add_parser('pause', help='stop the service until resumed or rebooted')
+    commands.add_parser('resume', help='start the configured service')
     commands.add_parser('watch')
     check = commands.add_parser('kernel-check')
     check.add_argument('parent_namespace')
@@ -542,6 +559,14 @@ def main():
 
             settings = hotspot_config.NetworkProfile.read(LIB / SETTINGS)
             hotspot_events.watch(settings, mutation_lock, cleanup_transaction=cleanup_lock)
+        elif action in ('pause', 'resume'):
+            unit = SYSTEMD / SERVICE
+            owned_file(unit)
+            if not unit.exists():
+                raise RuntimeError('Run gsconnect-helper configure first.')
+            operation = 'stop' if action == 'pause' else 'start'
+            run(['/usr/bin/systemctl', operation, SERVICE])
+            print('Service paused until resumed or rebooted.' if action == 'pause' else 'Service started.')
         elif action == 'remove':
             remove()
         else:

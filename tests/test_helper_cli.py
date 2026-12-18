@@ -70,6 +70,25 @@ class WizardTests(unittest.TestCase):
             cli.configure()
         self.admin.assert_not_called()
 
+    def test_management_commands(self):
+        for command in ('pause', 'resume', 'status'):
+            with patch.object(cli.sys, 'argv', ['helper', command]):
+                cli.main()
+            self.admin.assert_called_once_with(command)
+            self.admin.reset_mock()
+        with patch.object(cli.sys, 'argv', ['helper', 'logs']), patch.object(cli.subprocess, 'run') as run:
+            cli.main()
+            self.assertIn(app.SERVICE, run.call_args.args[0])
+            self.admin.assert_not_called()
+
+    def test_removal_requires_confirmation(self):
+        self.read.side_effect = ['', 'yes']
+        with patch.object(cli.sys, 'argv', ['helper', 'remove']):
+            cli.main()
+            self.admin.assert_not_called()
+            cli.main()
+            self.admin.assert_called_once_with('remove')
+
     def test_verification_requires_running_service_sets_and_one_jump(self):
         with (
             patch.object(app, 'run', return_value='active') as run,

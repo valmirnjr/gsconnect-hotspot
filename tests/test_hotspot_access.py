@@ -28,6 +28,7 @@ class ControllerTests(unittest.TestCase):
         self.patches = ExitStack()
         self.addCleanup(self.patches.close)
         for name, value in {
+            'MANAGER': self.directory / 'bin/gsconnect-helper',
             'HELPER': self.directory / 'sbin/gsconnect-hotspot',
             'LIB': self.directory / 'lib',
             'RUNTIME_DIR': self.directory / 'run',
@@ -345,6 +346,9 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual((app.LIB / app.SETTINGS).stat().st_mode & 0o777, 0o600)
             self.assertEqual((app.SYSTEMD / app.SERVICE).read_text(), app.service_text())
             self.assertIn(str(app.LIB / 'hotspot_access.py'), app.HELPER.read_text())
+            self.assertIn(str(app.LIB / 'helper_cli.py'), app.MANAGER.read_text())
+            result = subprocess.run([app.MANAGER, '--help'], capture_output=True, text=True, check=True)
+            self.assertIn('configure', result.stdout)
             argv[:] = ['helper', 'watch']
             app.main()
             watch.assert_called_once_with(config, app.mutation_lock, cleanup_transaction=app.cleanup_lock)
@@ -352,6 +356,7 @@ class ControllerTests(unittest.TestCase):
             app.main()
             self.assertEqual(list(app.LIB.iterdir()), [])
             self.assertFalse(app.HELPER.exists())
+            self.assertFalse(app.MANAGER.exists())
             self.assertFalse((app.SYSTEMD / app.SERVICE).exists())
 
     def test_lan_check_uses_active_ethernet_profile_without_a_gateway(self):
@@ -452,6 +457,25 @@ class ControllerTests(unittest.TestCase):
             app.remove()
         self.assertEqual(stopped, [True])
         self.assertFalse((app.SYSTEMD / app.SERVICE).exists())
+
+    def test_pause_and_resume_only_control_the_owned_service(self):
+        app.SYSTEMD.mkdir()
+        unit = app.SYSTEMD / app.SERVICE
+        with (
+            patch.object(app.os, 'geteuid', return_value=0),
+            patch.object(app, 'run') as command,
+            redirect_stdout(io.StringIO()),
+        ):
+            for action, operation in (('pause', 'stop'), ('resume', 'start')):
+                with patch.object(app.sys, 'argv', ['helper', action]):
+                    unit.write_text('another program')
+                    with self.assertRaisesRegex(RuntimeError, 'unrelated file'):
+                        app.main()
+                    command.assert_not_called()
+                    unit.write_text(app.MARKER)
+                    app.main()
+                    command.assert_called_once_with(['/usr/bin/systemctl', operation, app.SERVICE])
+                    command.reset_mock()
 
     def test_systemd_start_and_cleanup_jobs_get_a_bounded_longer_timeout(self):
         with patch.object(runtime, 'execute', return_value='') as command:
