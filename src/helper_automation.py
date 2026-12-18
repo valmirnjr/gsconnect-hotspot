@@ -127,8 +127,9 @@ def doctor():
                 pass
             if report['access'] == 'unverified':
                 issue('ACCESS_UNVERIFIED', 'inspect_logs')
-            elif report['access'] == 'allowed' and (
-                report['service'] != 'active' or report['peer'] != 'on_link'
+            elif report['access'] == 'unexpected' or (
+                report['access'] == 'allowed'
+                and (report['service'] != 'active' or report['peer'] != 'on_link')
             ):
                 issues.insert(0, 'UNEXPECTED_ACCESS')
                 suggestions.insert(0, 'pause_and_inspect')

@@ -132,7 +132,14 @@ def parse_filter(text):
     if 'INPUT' not in chains:
         raise RuntimeError('Could not read the IPv4 filter table')
     owned = [rule for rule in rules if rule[1] == CHAIN]
-    references = [rule for rule in rules if '-j' in rule and rule[rule.index('-j') + 1] == CHAIN]
+    references = [
+        rule
+        for rule in rules
+        if any(
+            flag in ('-j', '-g', '--jump', '--goto') and target == CHAIN
+            for flag, target in zip(rule, rule[1:])
+        )
+    ]
     if CHAIN in chains:
         marker = bridge_rules(None, None)[0]
         if not owned or owned[-1] != marker:
@@ -143,6 +150,30 @@ def parse_filter(text):
     if any(rule != jump_rule() for rule in references):
         raise RuntimeError('A foreign rule references the reserved hotspot chain')
     return chains, owned, references
+
+
+def authorization_matches(state, sets, rules, jumps):
+    device, phone, laptop = state['interface'], state['phone'], state['laptop']
+    expected = {
+        'peers': [device, phone, laptop],
+        'phones': [device, phone],
+        'locals': [device, laptop],
+    }
+    if jumps != [jump_rule()] or rules != bridge_rules(state, device):
+        return False
+    if not sets or sets.keys() != expected.keys():
+        return False
+    for name, values in expected.items():
+        definition = sets[name]
+        elements = definition.get('elem', [])
+        if definition.get('flags') or not isinstance(elements, list) or len(elements) != 1:
+            return False
+        value = elements[0]
+        if isinstance(value, dict) and isinstance(value.get('elem'), dict):
+            value = value['elem'].get('val')
+        if value != {'concat': values}:
+            return False
+    return True
 
 
 class Firewall:
@@ -264,6 +295,16 @@ class Firewall:
             errors.append(str(error))
         if errors:
             raise RuntimeError('; '.join(errors))
+
+    def verify_closed(self):
+        sets = self.guard()
+        _, rules, jumps = self.snapshot()
+        if (
+            jumps
+            or (rules and rules != bridge_rules(None, None))
+            or any(item.get('elem') for item in (sets or {}).values())
+        ):
+            raise RuntimeError('Unable to verify closure of GSConnect access')
 
     def refresh(self, desired, recheck):
         self.ensure_guard()

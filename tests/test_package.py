@@ -29,7 +29,9 @@ class PackageTests(unittest.TestCase):
             self.assertEqual((lib / name).read_bytes(), (ROOT / 'src' / name).read_bytes())
         self.assertFalse((dest / 'etc').exists())
         self.assertFalse((dest / 'usr/local').exists())
-        self.assertTrue(os.access(dest / 'DEBIAN/prerm', os.X_OK))
+        for script in ('prerm', 'postinst'):
+            self.assertTrue(os.access(dest / 'DEBIAN' / script, os.X_OK))
+            subprocess.run(['/bin/sh', '-n', dest / 'DEBIAN' / script], check=True)
         for entry in (dest / 'usr/bin/gsconnect-helper', lib / 'gsconnect-hotspot', lib / 'setup'):
             self.assertTrue(os.access(entry, os.X_OK))
             subprocess.run(['/bin/sh', '-n', entry], check=True)
@@ -50,6 +52,23 @@ class PackageTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertEqual(json.loads(result.stdout)['code'], 'NETWORK_ARGUMENTS_REQUIRED')
+
+    def test_postinst_only_attempts_upgrade_on_configured_systems(self):
+        script = (
+            (ROOT / 'packaging/postinst')
+            .read_text()
+            .replace('/run/systemd/system', str(self.directory))
+            .replace('/usr/lib/gsconnect-helper/gsconnect-hotspot', 'echo')
+        )
+
+        def invoke(*args):
+            return subprocess.run(
+                ['/bin/sh', '-c', script, 'postinst', *args], capture_output=True, text=True, check=True
+            ).stdout
+
+        self.assertEqual(invoke('configure'), '')
+        self.assertEqual(invoke('abort-upgrade', '0.2.0'), '')
+        self.assertEqual(invoke('configure', '0.2.0'), 'package-upgrade\n')
 
     def test_package_removal_leaves_foreign_service_alone(self):
         folder = self.directory

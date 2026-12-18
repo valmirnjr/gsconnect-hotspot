@@ -14,7 +14,7 @@ the reported condition before applying changes.
 | `PEER_OFF_LINK` | Verify the phone’s current address and subnet. Use gateway mode only for a phone hotspot. |
 | `SERVICE_INACTIVE` | If intentionally paused, leave it paused. Otherwise inspect the logs before resuming. |
 | `UNEXPECTED_ACCESS` | Disconnect from the network, pause the service and verify closure. Authorization has no timer. |
-| `ACCESS_CLOSED`, `ACCESS_UNVERIFIED` or `VERIFICATION_FAILED` | Check service status and local logs. The service may already be installed. |
+| `ACCESS_CLOSED`, `ACCESS_UNVERIFIED` or `VERIFICATION_FAILED` | Check service status and local logs. A failed activation attempts to disable the service and close access. Verify cleanup before retrying. |
 | `PREFLIGHT_FAILED` | Inspect namespace support and firewall tools on the host. Keep the isolated packet check enabled. |
 
 If the checks pass but remote input fails, verify pairing, remote input permissions

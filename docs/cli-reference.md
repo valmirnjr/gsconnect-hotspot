@@ -19,6 +19,7 @@ gsconnect-helper configure --dry-run --json \
   IPv4 address. Reachability and KDE Connect pairing remain untested.
 - `status` reports whether settings exist. For a configured installation
   it returns the service state and `allowed`, `closed` or `unverified` access.
+  The value `unexpected` indicates a mismatch between active rules and the selected peer.
   A successful status query can describe a paused or failed service.
 - `--dry-run` previews `configure`, `pause`, `resume` or `remove`. It skips file
   writes, locks, package installation, service changes and kernel packet tests.

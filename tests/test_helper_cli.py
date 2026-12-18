@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from fixtures import HOTSPOT
+from fixtures import HOTSPOT, STATE
 
 import helper_cli as cli
 import hotspot_access as app
@@ -120,11 +120,26 @@ class WizardTests(unittest.TestCase):
         with (
             patch.object(app, 'run', return_value='active') as run,
             patch.object(app.runtime, 'Firewall') as factory,
+            patch.object(app.hotspot_config.NetworkProfile, 'read', return_value=HOTSPOT),
+            patch.object(app, 'check_network', return_value=STATE),
         ):
             fw = factory.return_value
-            fw.guard.return_value = {'peers': {'elem': ['peer']}}
-            fw.snapshot.return_value = ([], [], ['jump'])
+            fw.guard.return_value = {
+                'peers': {'elem': [{'concat': [STATE['interface'], STATE['phone'], STATE['laptop']]}]},
+                'phones': {'elem': [{'concat': [STATE['interface'], STATE['phone']]}]},
+                'locals': {'elem': [{'concat': [STATE['interface'], STATE['laptop']]}]},
+            }
+            rules = app.runtime.bridge_rules(STATE, HOTSPOT.interface)
+            jumps = [app.runtime.jump_rule()]
+            fw.snapshot.return_value = ([], rules, jumps)
             app.verify_install()
+            fw.snapshot.return_value = ([], rules[-1:], jumps)
+            self.assertEqual(app.access_state(), 'unexpected')
+            fw.snapshot.return_value = ([], rules, jumps)
+            with patch.object(app, 'check_network', return_value={**STATE, 'phone': '192.168.50.88'}):
+                self.assertEqual(app.access_state(), 'unexpected')
+            fw.guard.return_value['phones']['elem'][0]['concat'][1] = '192.168.50.88'
+            self.assertEqual(app.access_state(), 'unexpected')
             for active, sets, jumps in [
                 ('failed', fw.guard.return_value, ['jump']),
                 ('active', None, []),

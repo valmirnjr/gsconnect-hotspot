@@ -303,7 +303,10 @@ class ControllerTests(unittest.TestCase):
             app.main()
         run.assert_called_once_with(['/usr/sbin/ufw', 'status'])
         child.assert_called_once()
-        self.assertEqual(child.call_args.args[0][:2], ['/usr/bin/unshare', '--net'])
+        self.assertEqual(
+            child.call_args.args[0][:4], ['/usr/bin/unshare', '--net', '/usr/bin/python3', '-EsB']
+        )
+        self.assertEqual(set(child.call_args.kwargs['env']), {'PATH', 'LC_ALL'})
         self.assertEqual(child.call_args.args[0][-1], HOTSPOT.interface)
         firewall.assert_not_called()
         self.assertEqual(list(self.directory.iterdir()), [])
@@ -440,6 +443,8 @@ class ControllerTests(unittest.TestCase):
     def test_service_stop_cleanup_can_acquire_mutation_lock_during_uninstall(self):
         app.SYSTEMD.mkdir()
         (app.SYSTEMD / app.SERVICE).write_text(app.service_text())
+        app.LIB.mkdir()
+        app.settings_path().write_text(app.MARKER + '\n' + HOTSPOT.serialize())
         stopped = []
 
         def systemctl(arguments, payload=None):
@@ -481,6 +486,33 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(settings.exists())
         self.assertEqual(code.read_text(), 'dpkg owns this file')
 
+    def test_upgrade_only_restarts_active_package_owned_service(self):
+        app.SYSTEMD.mkdir()
+        unit = app.SYSTEMD / app.SERVICE
+        settings = self.directory / 'package.conf'
+        with (
+            patch.object(app, 'PACKAGED', True),
+            patch.object(app, 'PACKAGE_SETTINGS', settings),
+            patch.object(app.os, 'geteuid', return_value=0),
+            patch.object(app, 'run') as command,
+            patch.object(app, 'service_state', return_value='active') as state,
+        ):
+            unit.write_text(app.service_text())
+            app.main(['package-upgrade'])
+            command.assert_not_called()
+            settings.write_text(app.MARKER + '\n' + HOTSPOT.serialize())
+            unit.write_text(app.service_text().replace('ExecStart=', 'ExecStart=/other'))
+            with self.assertRaisesRegex(RuntimeError, 'different installation'):
+                app.main(['package-upgrade'])
+            command.assert_not_called()
+            unit.write_text(app.service_text())
+            state.return_value = 'inactive'
+            app.main(['package-upgrade'])
+            command.assert_not_called()
+            state.return_value = 'active'
+            app.main(['package-upgrade'])
+            command.assert_called_once_with(['/usr/bin/systemctl', 'try-restart', app.SERVICE])
+
     def test_other_installation_cannot_be_removed(self):
         app.SYSTEMD.mkdir()
         (app.SYSTEMD / app.SERVICE).write_text(app.MARKER + '\nExecStart=/other/installer watch\n')
@@ -495,6 +527,7 @@ class ControllerTests(unittest.TestCase):
         with (
             patch.object(app.os, 'geteuid', return_value=0),
             patch.object(app, 'run') as command,
+            patch.object(app.runtime, 'Firewall') as firewall,
             redirect_stdout(io.StringIO()),
         ):
             for action, operation in (('pause', 'stop'), ('resume', 'start')):
@@ -507,6 +540,60 @@ class ControllerTests(unittest.TestCase):
                     app.main()
                     command.assert_called_once_with(['/usr/bin/systemctl', operation, app.SERVICE])
                     command.reset_mock()
+            firewall.return_value.close.assert_called_once()
+            firewall.return_value.verify_closed.assert_called_once()
+
+    def test_failed_activation_disables_service_and_verifies_cleanup(self):
+        with (
+            patch.object(app, 'run') as command,
+            patch.object(app, 'verify_install', side_effect=RuntimeError('activation failed')),
+            patch.object(app.runtime, 'Firewall') as firewall,
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'activation failed'):
+                app.start_and_verify()
+            command.assert_called_with(['/usr/bin/systemctl', 'disable', '--now', app.SERVICE])
+            firewall.return_value.close.assert_called_once()
+            firewall.return_value.verify_closed.assert_called_once()
+
+    def test_stop_failure_still_attempts_cleanup_and_reports_failure(self):
+        with (
+            patch.object(app, 'run', side_effect=RuntimeError('stop failed')),
+            patch.object(app.runtime, 'Firewall') as firewall,
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'stop failed'):
+                app.stop_and_close()
+            firewall.return_value.close.assert_called_once()
+            firewall.return_value.verify_closed.assert_called_once()
+
+    def test_pause_does_not_claim_success_if_closure_is_unverified(self):
+        app.SYSTEMD.mkdir()
+        (app.SYSTEMD / app.SERVICE).write_text(app.service_text())
+        with (
+            patch.object(app.os, 'geteuid', return_value=0),
+            patch.object(app, 'run'),
+            patch.object(app.runtime, 'Firewall') as firewall,
+        ):
+            firewall.return_value.verify_closed.side_effect = RuntimeError('residual access')
+            with self.assertRaisesRegex(RuntimeError, 'residual access'):
+                app.main(['pause'])
+
+    def test_same_launcher_and_marker_do_not_imply_ownership(self):
+        app.SYSTEMD.mkdir()
+        unit = app.SYSTEMD / app.SERVICE
+        unit.write_text(app.service_text().replace('Manage GSConnect access', 'Other controller'))
+        with patch.object(app, 'check_install_directories'), patch.object(app, 'run') as run:
+            for operation in (app.check_installation, app.remove):
+                with self.assertRaisesRegex(RuntimeError, 'different installation'):
+                    operation()
+            run.assert_not_called()
+        unit.write_text(app.service_text())
+        for operation in (app.check_installation, app.remove):
+            with (
+                patch.object(app, 'check_install_directories'),
+                self.assertRaisesRegex(RuntimeError, 'without its settings'),
+            ):
+                operation()
+        self.assertTrue(unit.exists())
 
     def test_systemd_start_and_cleanup_jobs_get_a_bounded_longer_timeout(self):
         with patch.object(runtime, 'execute', return_value='') as command:

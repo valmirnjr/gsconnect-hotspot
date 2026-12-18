@@ -23,7 +23,8 @@ same address would receive the exception, even if the phone has disconnected.
 Use `--peer gateway` only when your phone provides the hotspot. GSConnect and
 the phone app handle pairing and remote input permissions.
 
-If access appears to remain open, disconnect from the network, stop
-`gsconnect-hotspot.service` and inspect the [logs](README.md#controls).
+If access appears to remain open, disconnect from the network and run
+`gsconnect-helper pause`. This stops the listener, clears managed access and
+checks the result. Inspect the [logs](README.md#controls) if cleanup fails.
 A failed cleanup requires investigation. The authorization has no automatic
 timeout.

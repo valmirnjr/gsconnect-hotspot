@@ -199,11 +199,28 @@ def managed_files():
 def check_service_owner():
     unit = SYSTEMD / SERVICE
     owned_file(unit)
-    if unit.exists() and f'ExecStart={HELPER} watch' not in unit.read_text().splitlines():
+    # Older, incompatible controllers share the marker and launcher path.
+    # Only the exact managed unit identifies this service, even for emergency pause.
+    if unit.exists() and unit.read_text() != service_text():
         raise SetupError(
             'OTHER_INSTALLATION',
             'A different installation owns this service. Remove it using its original installer first.',
         )
+
+
+def check_installation(*, removing=False):
+    check_service_owner()
+    for path in managed_files():
+        owned_file(path)
+    unit = SYSTEMD / SERVICE
+    existing = unit.exists() or any(path.exists() for path in managed_files())
+    if not settings_path().exists() and (existing or removing):
+        # Package removal must still clean up its exact unit after settings loss.
+        if not (removing and PACKAGED and unit.exists()):
+            raise SetupError(
+                'SERVICE_WITHOUT_SETTINGS',
+                'Cannot identify this installation without its settings. Inspect it before making changes.',
+            )
 
 
 def check_install_directories():
@@ -318,10 +335,12 @@ def check_network(profile):
     gateway = None
     if profile.peer == 'gateway':
         gateway = nm('--get-values', 'IP4.GATEWAY', 'device', 'show', profile.interface)
-    if not profile.resolve(addresses, gateway):
+    state = profile.resolve(addresses, gateway)
+    if not state:
         raise SetupError(
             'PEER_OFF_LINK', 'Select a different host on the same IPv4 subnet or a private phone gateway'
         )
+    return state
 
 
 def preflight(profile):
@@ -336,9 +355,8 @@ def preflight(profile):
         )
     check_network(profile)
     check_install_directories()
-    check_service_owner()
+    check_installation()
     for path in [
-        *managed_files(),
         OLD_UNIT,
         *old_hook_paths(),
         *(SYSTEMD / name for name in (REFRESH, CLOSE, TIMER, SERVICE)),
@@ -355,7 +373,7 @@ def preflight(profile):
             '/usr/bin/unshare',
             '--net',
             '/usr/bin/python3',
-            '-B',
+            '-EsB',
             str(Path(__file__).resolve()),
             'kernel-check',
             parent_namespace,
@@ -363,6 +381,7 @@ def preflight(profile):
         ],
         check=True,
         timeout=25,
+        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'},
         capture_output=True,
     )
 
@@ -419,10 +438,32 @@ def install(profile):
         write_root_file(settings_path(), settings.encode(), 0o600)
         write_root_file(SYSTEMD / SERVICE, service_text().encode(), 0o644)
         run(['/usr/bin/systemctl', 'daemon-reload'])
-    run(['/usr/bin/systemctl', 'enable', '--now', SERVICE])
-    verify_install()
+    start_and_verify()
     print('Service active. The firewall allows the configured phone address.')
     return True
+
+
+def stop_and_close(*, disable=False):
+    # Wait for systemd's stop job before taking the lock used by ExecStopPost.
+    operation = ['disable', '--now'] if disable else ['stop']
+    try:
+        run(['/usr/bin/systemctl', *operation, SERVICE])
+    finally:
+        # An already inactive service may have skipped its cleanup hook.
+        with cleanup_lock():
+            firewall = runtime.Firewall()
+            firewall.close()
+            firewall.verify_closed()
+
+
+def start_and_verify():
+    try:
+        run(['/usr/bin/systemctl', 'enable', '--now', SERVICE])
+        verify_install()
+    except (Exception, KeyboardInterrupt):
+        # Do not leave a newly configured, unverified exception active at boot.
+        stop_and_close(disable=True)
+        raise
 
 
 def service_state():
@@ -432,14 +473,21 @@ def service_state():
 def access_state():
     firewall = runtime.Firewall()
     sets = firewall.guard()
-    _, _, jumps = firewall.snapshot()
-    if sets:
-        populated = [bool(s.get('elem')) for s in sets.values()]
-        if all(populated) and len(jumps) == 1:
-            return 'allowed'
-        if not any(populated) and not jumps:
+    _, rules, jumps = firewall.snapshot()
+    if not sets:
+        return 'unverified'
+    if not any(item.get('elem') for item in sets.values()) and not jumps:
+        if not rules or rules == runtime.bridge_rules(None, None):
             return 'closed'
-    return 'unverified'
+        return 'unverified'
+    try:
+        profile = hotspot_config.NetworkProfile.read(settings_path())
+        state = check_network(profile)
+    except SetupError:
+        return 'unexpected'
+    if runtime.authorization_matches(state, sets, rules, jumps):
+        return 'allowed'
+    return 'unexpected'
 
 
 def verify_install():
@@ -454,9 +502,7 @@ def verify_install():
 def remove():
     # Check all destinations before stopping a service or removing any file.
     check_install_directories()
-    check_service_owner()
-    for path in managed_files():
-        owned_file(path)
+    check_installation(removing=True)
     for name in (TIMER, REFRESH, CLOSE, SERVICE):
         owned_file(SYSTEMD / name)
     detach_old_startup_dependency()
@@ -481,7 +527,11 @@ def status():
     print('Firewall access:', access)
     print('Network adapter:', profile.interface)
     print('Phone address:', 'automatic (hotspot gateway)' if profile.peer == 'gateway' else profile.peer)
-    if access == 'unverified' or service == 'failed' or (service != 'active' and access == 'allowed'):
+    if (
+        access in ('unverified', 'unexpected')
+        or service == 'failed'
+        or (service != 'active' and access == 'allowed')
+    ):
         print('Check gsconnect-helper logs. Access has no automatic timeout.')
     elif service == 'inactive':
         print('Run gsconnect-helper resume to start the service.')
@@ -571,6 +621,9 @@ def kernel_check(parent_namespace, interface):
 
         probe(False)
         firewall.publish(state)
+        _, rules, jumps = firewall.snapshot()
+        if not runtime.authorization_matches(state, firewall.guard(), rules, jumps):
+            raise RuntimeError('Isolated firewall authorization did not match the expected peer and rules')
         probe(True)
         # A reply makes the UDP flow established, emulating UFW's early accept.
         receiver.sendto(b'reply', (state['phone'], 40000))
@@ -605,6 +658,7 @@ def parse_args(argv):
     commands.add_parser('pause', help='stop the service until resumed or rebooted')
     commands.add_parser('resume', help='start the configured service')
     commands.add_parser('watch')
+    commands.add_parser('package-upgrade')
     check = commands.add_parser('kernel-check')
     check.add_argument('parent_namespace')
     check.add_argument('interface', type=hotspot_config.validate_interface)
@@ -622,6 +676,11 @@ def main(argv=None):
         preflight(profile)
         print('Checks passed. No service installed or host firewall rules changed.')
         return
+    if action == 'package-upgrade':
+        if not PACKAGED:
+            raise RuntimeError('This operation belongs to the Debian package.')
+        if not settings_path().exists():
+            return
     if action == 'kernel-check':
         kernel_check(args.parent_namespace, args.interface)
         return
@@ -642,6 +701,11 @@ def main(argv=None):
             raise SetupError('BUSY', f'Hotspot update is busy; retry {action} shortly')
         if action == 'install':
             return install(profile)
+        elif action == 'package-upgrade':
+            # dpkg may have replaced code underneath an active listener.
+            check_service_owner()
+            if (SYSTEMD / SERVICE).exists() and service_state() == 'active':
+                run(['/usr/bin/systemctl', 'try-restart', SERVICE])
         elif action == 'watch':
             if not os.environ.get('NOTIFY_SOCKET') or not os.environ.get('INVOCATION_ID'):
                 raise RuntimeError(
@@ -657,8 +721,10 @@ def main(argv=None):
             check_service_owner()
             if not unit.exists():
                 raise RuntimeError('Run gsconnect-helper configure first.')
-            operation = 'stop' if action == 'pause' else 'start'
-            run(['/usr/bin/systemctl', operation, SERVICE])
+            if action == 'pause':
+                stop_and_close()
+            else:
+                run(['/usr/bin/systemctl', 'start', SERVICE])
             print('Service paused until resumed or rebooted.' if action == 'pause' else 'Service started.')
         elif action == 'remove':
             remove()

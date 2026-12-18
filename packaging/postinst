@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+# Never start a service on first install, in an offline image or after a pause.
+if [ "$1" = configure ] && [ -n "${2:-}" ] && [ -d /run/systemd/system ]; then
+    /usr/lib/gsconnect-helper/gsconnect-hotspot package-upgrade
+fi

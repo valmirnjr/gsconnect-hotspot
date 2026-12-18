@@ -16,6 +16,16 @@ class FirewallTests(unittest.TestCase):
     def refresh(self):
         self.firewall.refresh(self.active, lambda: deepcopy(self.active))
 
+    def test_pause_verification_rejects_residual_jump_and_rules(self):
+        self.refresh()
+        with self.assertRaisesRegex(RuntimeError, 'verify closure'):
+            self.firewall.verify_closed()
+        self.firewall.close()
+        self.firewall.verify_closed()
+        self.kernel.rules.append(fw.jump_rule())
+        with self.assertRaisesRegex(RuntimeError, 'verify closure'):
+            self.firewall.verify_closed()
+
     def test_guard_precedes_runtime_accept_and_lease_is_published_last(self):
         self.refresh()
         payloads = [payload for _, payload in self.kernel.calls if payload]
@@ -184,6 +194,14 @@ class FirewallTests(unittest.TestCase):
             self.refresh()
         self.assertIn(rule, self.kernel.rules)
         self.assertFalse(any(args[0] == fw.RESTORE for args, _ in self.kernel.calls))
+
+    def test_foreign_goto_prevents_mutation(self):
+        self.refresh()
+        self.kernel.rules.append(['-A', 'foreign-chain', '-g', fw.CHAIN])
+        original = deepcopy(self.kernel.rules)
+        with self.assertRaisesRegex(RuntimeError, 'foreign rule references'):
+            self.firewall.close_bridge()
+        self.assertEqual(self.kernel.rules, original)
 
     def test_foreign_jump_is_not_removed(self):
         self.firewall.ensure_guard()
