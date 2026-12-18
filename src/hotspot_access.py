@@ -54,6 +54,14 @@ MARKER = '# Owned by ' + runtime.OWNER
 CLEANUP_LOCK_WAIT_SECONDS = 5
 
 
+class SetupError(RuntimeError):
+    """Keep automation codes separate from human-readable system details."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
 def run(arguments, payload=None):
     if arguments[0] == '/usr/bin/systemctl':
         # Cover startup and BOTH main-process and post-exit shutdown phases.
@@ -145,9 +153,10 @@ def overlaps_feature(entry, interface):
 def audit_existing_policy(interface):
     for entry in inventory():
         if overlaps_feature(entry, interface):
-            raise RuntimeError(
+            raise SetupError(
+                'POLICY_CONFLICT',
                 'An unrelated rule already allows GSConnect ports on the selected interface. '
-                'It was preserved; inspect sudo ufw status numbered before installation.'
+                'It was preserved; inspect sudo ufw status numbered before installation.',
             )
 
 
@@ -191,8 +200,9 @@ def check_service_owner():
     unit = SYSTEMD / SERVICE
     owned_file(unit)
     if unit.exists() and f'ExecStart={HELPER} watch' not in unit.read_text().splitlines():
-        raise RuntimeError(
-            'A different installation owns this service. Remove it using its original installer first.'
+        raise SetupError(
+            'OTHER_INSTALLATION',
+            'A different installation owns this service. Remove it using its original installer first.',
         )
 
 
@@ -297,24 +307,34 @@ def stop_feature_units():
         (SYSTEMD / name).unlink(missing_ok=True)
 
 
-def preflight(profile):
-    import hotspot_events
-
-    hotspot_events.load_gi()  # Verify the listener dependency before changing files.
-    if not run(['/usr/sbin/ufw', 'status']).startswith('Status: active'):
-        raise RuntimeError(
-            'UFW is inactive. Review your firewall policy with sudo ufw status verbose before enabling it. '
-            'Setup left UFW unchanged.'
-        )
+def check_network(profile):
     active = nm('--terse', '--fields', 'UUID,DEVICE', 'connection', 'show', '--active')
     if f'{profile.profile_uuid}:{profile.interface}' not in active.splitlines():
-        raise RuntimeError('Connect to the selected NetworkManager profile on the specified interface first')
+        raise SetupError(
+            'PROFILE_INACTIVE',
+            'Connect to the selected NetworkManager profile on the specified interface first',
+        )
     addresses = nm('--get-values', 'IP4.ADDRESS', 'device', 'show', profile.interface).splitlines()
     gateway = None
     if profile.peer == 'gateway':
         gateway = nm('--get-values', 'IP4.GATEWAY', 'device', 'show', profile.interface)
     if not profile.resolve(addresses, gateway):
-        raise RuntimeError('Select a different host on the same IPv4 subnet or a private phone gateway')
+        raise SetupError(
+            'PEER_OFF_LINK', 'Select a different host on the same IPv4 subnet or a private phone gateway'
+        )
+
+
+def preflight(profile):
+    import hotspot_events
+
+    hotspot_events.load_gi()  # Verify the listener dependency before changing files.
+    if not run(['/usr/sbin/ufw', 'status']).startswith('Status: active'):
+        raise SetupError(
+            'UFW_INACTIVE',
+            'UFW is inactive. Review your firewall policy with sudo ufw status verbose before enabling it. '
+            'Setup left UFW unchanged.',
+        )
+    check_network(profile)
     check_install_directories()
     check_service_owner()
     for path in [
@@ -424,9 +444,10 @@ def access_state():
 
 def verify_install():
     if service_state() != 'active' or access_state() != 'allowed':
-        raise RuntimeError(
+        raise SetupError(
+            'VERIFICATION_FAILED',
             'Files installed, but phone access could not be verified. Check the network and '
-            'run gsconnect-helper logs.'
+            'run gsconnect-helper logs.',
         )
 
 
@@ -618,7 +639,7 @@ def main(argv=None):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError(f'Hotspot update is busy; retry {action} shortly')
+            raise SetupError('BUSY', f'Hotspot update is busy; retry {action} shortly')
         if action == 'install':
             return install(profile)
         elif action == 'watch':

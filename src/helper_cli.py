@@ -125,6 +125,7 @@ def main(argv=None):
     setup.add_argument('--interface', help='network interface for unattended setup')
     setup.add_argument('--profile', help='NetworkManager UUID for unattended setup')
     setup.add_argument('--peer', help='phone IPv4 address or gateway for a phone hotspot')
+    actions.add_parser('doctor', help='check dependencies, network and firewall without changing them')
     actions.add_parser('status', help='show service and firewall state')
     actions.add_parser('pause', help='close access until resumed or rebooted')
     actions.add_parser('resume', help='start the configured service')
@@ -132,6 +133,9 @@ def main(argv=None):
     removal = actions.add_parser('remove', help='remove the service, settings and firewall rules')
     removal.add_argument('--yes', action='store_true', help='confirm unattended removal')
     for name, command in actions.choices.items():
+        command.json_errors = '--json' in argv
+        if name in ('configure', 'pause', 'resume', 'remove'):
+            command.add_argument('--dry-run', action='store_true', help='preview without making changes')
         if name == 'logs':
             continue
         command.add_argument('--non-interactive', action='store_true', help='never prompt or invoke sudo')
@@ -142,7 +146,6 @@ def main(argv=None):
             default=argparse.SUPPRESS,
             help='print one JSON report without prompts',
         )
-        command.json_errors = '--json' in argv
     parser.json_errors = '--json' in argv
     try:
         args = parser.parse_args(argv)
@@ -150,6 +153,7 @@ def main(argv=None):
         return automation.emit(automation.result('INVALID_ARGUMENTS', automation.USAGE), True)
     explicit = any(getattr(args, field, None) is not None for field in ('interface', 'profile', 'peer'))
     unattended = args.json or getattr(args, 'non_interactive', False) or getattr(args, 'yes', False)
+    unattended = unattended or args.action == 'doctor' or getattr(args, 'dry_run', False)
     if explicit and not unattended:
         parser.error('Use --non-interactive with explicit network settings.')
     if unattended:

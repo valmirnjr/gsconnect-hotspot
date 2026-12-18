@@ -113,3 +113,95 @@ class AutomationTests(unittest.TestCase):
                 args = ['--yes'] if action == 'remove' else []
                 self.report(action, *args)
                 privileged.assert_called_with([action])
+
+    def connected(self):
+        args = self.network()
+        profile = app.hotspot_config.NetworkProfile(*args[2::2])
+        self.config.write_text(profile.serialize())
+        self.stack.enter_context(patch.object(cli.automation, 'missing_dependencies', return_value=[]))
+        self.stack.enter_context(patch.object(app, 'run', return_value='Status: active'))
+        self.stack.enter_context(patch.object(app, 'service_state', return_value='active'))
+        self.access = self.stack.enter_context(patch.object(app, 'access_state', return_value='allowed'))
+        self.nm = self.stack.enter_context(
+            patch.object(app, 'nm', side_effect=[f'{profile.profile_uuid}:wlan0', '192.168.1.2/24'])
+        )
+
+    def test_doctor_checks_subnet_without_claiming_reachability(self):
+        self.connected()
+        report = self.report('doctor')
+        self.assertTrue(report['healthy'])
+        self.assertEqual(report['peer'], 'on_link')
+        self.assertEqual(report['issues'], [])
+        for private in self.network()[2::2]:
+            self.assertNotIn(private, str(report))
+
+    def test_doctor_prioritizes_unexpected_access_on_other_network(self):
+        self.connected()
+        self.nm.side_effect = ['other:wlan0']
+        report = self.report('doctor', expected=4)
+        self.assertEqual(report['suggested_action'], 'pause_and_inspect')
+        self.assertIn('PROFILE_INACTIVE', report['issues'])
+
+    def test_doctor_reports_unavailable_peer_and_closed_access(self):
+        self.connected()
+        self.nm.side_effect = [f'{self.network()[4]}:wlan0', '10.0.0.5/24']
+        self.access.return_value = 'closed'
+        report = self.report('doctor', expected=4)
+        self.assertEqual(report['issues'], ['PEER_OFF_LINK'])
+        self.assertEqual(report['suggested_action'], 'reconfigure')
+
+    def test_doctor_does_not_escalate(self):
+        self.connected()
+        self.uid.return_value = 1000
+        self.assertEqual(self.report('doctor', expected=3)['issues'], ['ROOT_REQUIRED'])
+        self.nm.assert_not_called()
+        self.access.assert_not_called()
+
+    def test_doctor_reports_missing_requirements_and_inactive_ufw(self):
+        with (
+            patch.object(cli.automation, 'missing_dependencies', return_value=['nft']),
+            patch.object(app, 'run', return_value='Status: inactive'),
+        ):
+            report = self.report('doctor', expected=4)
+        self.assertEqual(report['issues'], ['MISSING_DEPENDENCY', 'NOT_CONFIGURED', 'UFW_INACTIVE'])
+
+    def test_dry_run_never_locks_installs_or_probes_kernel(self):
+        self.connected()
+        self.uid.return_value = 1000
+        with patch.object(app, 'main') as action, patch.object(app, 'preflight') as check:
+            for args in [self.network(), ['remove'], ['pause'], ['resume']]:
+                report = self.report(*args, '--dry-run')
+                self.assertTrue(report['dry_run'])
+                self.assertFalse(report['changed'])
+                self.assertTrue(report['planned_actions'])
+            self.assertEqual(list(self.root.iterdir()), [self.config])
+            action.assert_not_called()
+            check.assert_not_called()
+
+    def test_preview_rejects_wrong_network(self):
+        self.connected()
+        self.nm.side_effect = ['other:wlan0']
+        self.assertEqual(self.report(*self.network(), '--dry-run', expected=4)['code'], 'PROFILE_INACTIVE')
+
+    def test_repeat_install_preserves_files_and_handles_changed_code(self):
+        self.connected()
+        settings = app.hotspot_config.NetworkProfile.read(self.config)
+        lib = self.root / 'lib'
+        with (
+            patch.object(app, 'LIB', lib),
+            patch.object(app, 'MANAGER', self.root / 'manager'),
+            patch.object(app, 'HELPER', self.root / 'helper'),
+            patch.object(app, 'preflight'),
+            patch.object(app, 'check_secure_directory'),
+            patch.object(app.os, 'fchown'),
+            patch.object(app, 'run', return_value='enabled'),
+            patch.object(app, 'detach_old_startup_dependency'),
+            patch.object(app, 'stop_feature_units') as stop,
+            patch.object(app.runtime, 'Firewall'),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(app.install(settings))
+            self.assertFalse(app.install(settings))
+            stop.assert_called_once()
+            (lib / 'helper_cli.py').write_text('older code')
+            self.assertTrue(app.install(settings))
