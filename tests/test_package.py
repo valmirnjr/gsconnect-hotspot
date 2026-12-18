@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import json
 import os
 import shutil
 import subprocess
@@ -40,6 +41,15 @@ class PackageTests(unittest.TestCase):
         )
         self.assertIn('configure', result.stdout)
         self.assertIn('pause', result.stdout)
+        result = subprocess.run(
+            ['/usr/bin/python3', '-EsB', lib / 'helper_cli.py', 'configure', '--json'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)['code'], 'NETWORK_ARGUMENTS_REQUIRED')
 
     def test_package_removal_leaves_foreign_service_alone(self):
         folder = self.directory

@@ -205,3 +205,10 @@ class AutomationTests(unittest.TestCase):
             stop.assert_called_once()
             (lib / 'helper_cli.py').write_text('older code')
             self.assertTrue(app.install(settings))
+
+    def test_missing_settings_with_existing_service_needs_inspection(self):
+        (self.root / app.SERVICE).write_text(app.service_text())
+        self.uid.return_value = 1000
+        self.assertEqual(self.report('status', expected=4)['code'], 'SERVICE_WITHOUT_SETTINGS')
+        with patch.object(cli.automation, 'missing_dependencies', return_value=[]):
+            self.assertEqual(self.report('doctor', expected=4)['suggested_action'], 'inspect_installation')

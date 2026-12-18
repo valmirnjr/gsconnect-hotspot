@@ -15,7 +15,9 @@ install -m 755 packaging/prerm "$stage/DEBIAN/prerm"
 install -m 644 packaging/gsconnect-helper.desktop "$stage/usr/share/applications/"
 install -m 755 packaging/setup "$lib/"
 install -m 644 src/helper_cli.py src/helper_automation.py src/hotspot_access.py src/hotspot_config.py src/hotspot_events.py src/hotspot_firewall.py "$lib/"
-install -m 644 README.md SECURITY.md "$doc/"
+install -m 644 README.md SECURITY.md CONTRIBUTING.md "$doc/"
+install -d -m 755 "$doc/docs"
+install -m 644 docs/*.md "$doc/docs/"
 install -m 644 LICENSE "$doc/copyright"
 cat > "$stage/usr/bin/gsconnect-helper" <<'EOF'
 #!/bin/sh

@@ -20,6 +20,9 @@ For a manual installation test use the [disposable-system checklist](CONTRIBUTIN
 Running the installer or package removal against a working desktop can change
 its live service and firewall.
 
+See the [architecture](docs/architecture.md), [CLI contract](docs/cli-reference.md)
+and [diagnostic guide](docs/troubleshooting.md) for operational details.
+
 ## Changes that cross modules
 
 - Start at `src/helper_cli.py` for user commands and `src/hotspot_access.py`

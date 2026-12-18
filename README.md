@@ -34,6 +34,9 @@ in KDE Connect.
 
 ## Controls
 
+Run `gsconnect-helper doctor` to diagnose setup problems. For automation, see
+the [CLI reference](docs/cli-reference.md) for JSON reports and dry runs.
+
 | Task | Command |
 | --- | --- |
 | Check access or read logs | `gsconnect-helper status` or `gsconnect-helper logs` |

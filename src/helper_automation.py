@@ -35,6 +35,8 @@ def emit(report, as_json):
 
 def status():
     if not app.settings_path().exists():
+        if (app.SYSTEMD / app.SERVICE).exists():
+            return result('SERVICE_WITHOUT_SETTINGS', BLOCKED, configured=False)
         return result('NOT_CONFIGURED', configured=False)
     if os.geteuid():
         return result('ROOT_REQUIRED', PRIVILEGE, configured=True)
@@ -80,7 +82,10 @@ def doctor():
     if missing:
         issue('MISSING_DEPENDENCY', 'install_dependencies')
     if not configured:
-        issue('NOT_CONFIGURED', 'configure')
+        if (app.SYSTEMD / app.SERVICE).exists():
+            issue('SERVICE_WITHOUT_SETTINGS', 'inspect_installation')
+        else:
+            issue('NOT_CONFIGURED', 'configure')
     if os.geteuid():
         issue('ROOT_REQUIRED', 'rerun_as_root')
     else:
@@ -151,8 +156,11 @@ def preview(profile):
         if current
         else ['write_configuration', 'install_service', 'update_runtime_firewall', 'enable_and_start_service']
     )
+    if not current and not app.PACKAGED:
+        steps.insert(0, 'copy_source_and_launchers')
     return result(
         'PREVIEW',
+        replaces_service=(app.SYSTEMD / app.SERVICE).exists() and current is not True,
         dry_run=True,
         changed=False,
         would_change=None if current is None else not current,
@@ -200,6 +208,8 @@ def dispatch(args):
                 'resume': ['start_service'],
                 'remove': ['stop_service', 'remove_runtime_firewall', 'remove_service_and_settings'],
             }
+            if not app.PACKAGED:
+                steps['remove'].append('remove_source_and_launchers')
             return result('PREVIEW', dry_run=True, changed=False, planned_actions=steps[args.action])
         if args.action == 'remove' and not args.yes:
             return result('CONFIRMATION_REQUIRED', USAGE)

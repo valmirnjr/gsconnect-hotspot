@@ -2,6 +2,9 @@
 
 ## Advanced setup
 
+For non-interactive use and JSON reports, see the [CLI reference](docs/cli-reference.md).
+The lower-level commands below also support manual preflight checks.
+
 For scripted installations, set `DEVICE` and `PROFILE` to the interface and
 UUID shown by `nmcli -f NAME,UUID,DEVICE connection show --active`. Set `PEER`
 to the phone’s IPv4 address or use `gateway` only for a phone hotspot.
@@ -42,6 +45,7 @@ GitHub Actions runs the full suite on Ubuntu. If you have Ruff, run
 
 | File | Responsibility | A good starting point |
 | --- | --- | --- |
+| [helper_automation.py](src/helper_automation.py) | JSON, diagnostics, dry runs and exit codes | `dispatch` |
 | [helper_cli.py](src/helper_cli.py) | Discover networks, guide setup and dispatch management commands | `configure` |
 | [hotspot_config.py](src/hotspot_config.py) | Select the interface, profile and on-link peer | `NetworkProfile.resolve` |
 | [hotspot_access.py](src/hotspot_access.py) | CLI, UFW checks, isolated packet test, files and systemd lifecycle | `preflight`, `install`, `remove` |
