@@ -7,9 +7,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from uuid import UUID
 
 import hotspot_access as app
-from hotspot_config import NetworkProfile, host_address
+from hotspot_config import NetworkProfile, host_address, validate_interface
 
 
 def admin(*args):
@@ -20,21 +21,43 @@ def admin(*args):
 
 
 def choose_connection():
-    output = app.nm('--terse', '--fields', 'UUID,DEVICE,TYPE', 'connection', 'show', '--active')
+    output = app.nm('--terse', '--fields', 'UUID,DEVICE,TYPE,NAME', 'connection', 'show', '--active')
     connections = []
     for line in output.splitlines():
-        uuid, device, kind = line.split(':', 2)
-        if kind in ('802-11-wireless', 'wifi', '802-3-ethernet', 'ethernet') and device:
-            connections.append((uuid, device))
-    if len(connections) != 1:
-        raise RuntimeError('Connect to one Wi-Fi or Ethernet network and retry.')
-    return connections[0]
+        # NAME is last because it can contain colons. Never use it as a command argument.
+        try:
+            uuid, device, kind, name = line.split(':', 3)
+            validate_interface(device)
+            UUID(uuid)
+        except ValueError:
+            continue
+        if kind not in ('802-11-wireless', 'wifi', '802-3-ethernet', 'ethernet', 'bridge', 'bond', 'vlan'):
+            continue
+        addresses = app.nm('--get-values', 'IP4.ADDRESS', 'device', 'show', device).splitlines()
+        if not addresses:
+            continue
+        label = ''.join(c for c in name.replace(r'\:', ':') if c.isprintable())
+        connections.append((uuid, device, addresses, label))
+    if not connections:
+        raise RuntimeError('Connect to a Wi-Fi or wired network with IPv4, then rerun setup.')
+    if len(connections) == 1:
+        choice = 0
+    else:
+        print('Select the network you share with your phone.')
+        for index, (_, device, _, label) in enumerate(connections, 1):
+            print(f'{index}. {label} ({device})')
+        while True:
+            reply = input('Network number: ').strip()
+            if reply in {str(i) for i in range(1, len(connections) + 1)}:
+                choice = int(reply) - 1
+                break
+            print('Choose a number from the list.')
+    uuid, device, addresses, label = connections[choice]
+    print(f'Selected network: {label} ({device})')
+    return uuid, device, addresses
 
 
-def choose_peer(uuid, device):
-    addresses = app.nm('--get-values', 'IP4.ADDRESS', 'device', 'show', device).splitlines()
-    if not addresses:
-        raise RuntimeError('This connection needs an IPv4 address. Reconnect and try again.')
+def choose_peer(uuid, device, addresses):
     print('1. My phone provides the hotspot')
     print('2. Both devices share a network')
     while True:
@@ -66,9 +89,8 @@ def choose_peer(uuid, device):
 
 def configure():
     print('GSConnect Network Helper')
-    uuid, device = choose_connection()
-    print(f'Network adapter: {device}')
-    profile = choose_peer(uuid, device)
+    uuid, device, addresses = choose_connection()
+    profile = choose_peer(uuid, device, addresses)
     print(f'Allow {profile.peer} on this network and start the helper at boot.')
     print(f'Other networks on {device} will block TCP 1716–1764 and UDP 1716.')
     if input('Apply this configuration? [y/N] ').strip().lower() not in ('y', 'yes'):

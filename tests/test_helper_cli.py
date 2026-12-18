@@ -9,7 +9,7 @@ from fixtures import HOTSPOT
 import helper_cli as cli
 import hotspot_access as app
 
-WIFI = f'{HOTSPOT.profile_uuid}:wlan0:802-11-wireless'
+WIFI = f'{HOTSPOT.profile_uuid}:wlan0:802-11-wireless:Test Wi-Fi'
 ADDRESS = '192.168.50.2/24'
 
 
@@ -37,6 +37,25 @@ class WizardTests(unittest.TestCase):
         self.admin.assert_called_once_with(
             'install', '--interface', 'wlan0', '--profile', HOTSPOT.profile_uuid, '--peer', '192.168.50.7'
         )
+
+    def test_pick_wired_from_multiple_profiles(self):
+        ethernet = '22222222-3333-4444-8555-666666666666'
+        other = f'{ethernet}:enp1s0:802-3-ethernet:Local\\: Office\x1b'
+        self.nm.side_effect = [WIFI + '\n' + other, ADDRESS, '10.1.2.3/24']
+        self.read.side_effect = ['0', 'x', '2', '2', '10.1.2.8', 'y']
+        cli.configure()
+        self.admin.assert_called_once_with(
+            'install', '--interface', 'enp1s0', '--profile', ethernet, '--peer', '10.1.2.8'
+        )
+        self.assertIn('Selected network: Local: Office (enp1s0)', self.output.getvalue())
+        self.assertNotIn('\x1b', self.output.getvalue())
+
+    def test_no_ipv4_or_only_loopback(self):
+        self.nm.side_effect = [WIFI + f'\n{HOTSPOT.profile_uuid}:lo:loopback:lo', '']
+        with self.assertRaisesRegex(RuntimeError, 'IPv4'):
+            cli.configure()
+        self.admin.assert_not_called()
+        self.read.assert_not_called()
 
     def test_cancel_default(self):
         self.nm.side_effect = [WIFI, ADDRESS, '192.168.50.1']
